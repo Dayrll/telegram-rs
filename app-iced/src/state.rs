@@ -2594,7 +2594,9 @@ impl State {
         self.kick_confirm = None;
         self.admin_menu = None;
         self.admin_confirm = None;
+        self.admin_self_id = None;
         self.muted = false;
+        self.blocked = false;
         self.topic_reset();
         self.pinned_id = None;
         self.create_menu_open = false;
@@ -2972,7 +2974,9 @@ impl State {
         self.kick_confirm = None;
         self.admin_menu = None;
         self.admin_confirm = None;
+        self.admin_self_id = None;
         self.muted = false;
+        self.blocked = false;
         self.topic_reset();
         self.emoji_panel_open = false;
         self.sticker_picker_open = false;
@@ -3009,7 +3013,9 @@ impl State {
         self.kick_confirm = None;
         self.admin_menu = None;
         self.admin_confirm = None;
+        self.admin_self_id = None;
         self.muted = false;
+        self.blocked = false;
         self.topic_reset();
         self.emoji_panel_open = false;
         self.sticker_picker_open = false;
@@ -4694,6 +4700,22 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn blocked_and_admin_identity_reset_on_chat_and_account_changes() {
+        let (mut state, _) = demo_state();
+        state.blocked = true;
+        state.admin_self_id = Some(42);
+        state.open_chat(7);
+        assert!(!state.blocked);
+        assert_eq!(state.admin_self_id, None);
+
+        state.blocked = true;
+        state.admin_self_id = Some(42);
+        state.reset_to_login();
+        assert!(!state.blocked);
+        assert_eq!(state.admin_self_id, None);
     }
 
     #[test]
