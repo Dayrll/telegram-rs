@@ -16,7 +16,5 @@ serde = { version = "1", features = ["derive"] }
 bincode = "1"
 futures-core = { version = "0.3", default-features = false }
 chacha20poly1305 = { version = "0.11", features = ["rand_core"] }
-# Keyring 4 pulls a database backend whose libsql build rejects the worker's
-# cross-Linux Zig target; v3 provides the same Entry API without that backend.
-keyring = "3"
+keyring = "4"
 zeroize = "1"
