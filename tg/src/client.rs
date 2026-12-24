@@ -1683,9 +1683,11 @@ pub fn media_kind_of_document(doc: &grammers_client::media::Document) -> Option<
             alt: s.alt.clone(),
         });
     }
+    if attributes.iter().any(|attr| matches!(attr, Attr::Animated)) {
+        return Some(MediaKind::Gif { name, size });
+    }
     for attr in &attributes {
         match attr {
-            Attr::Animated => return Some(MediaKind::Gif { name, size }),
             Attr::Video(v) => {
                 return Some(MediaKind::Video {
                     name,
@@ -1749,6 +1751,7 @@ fn transcode_ogg_for_playback_blocking(cached: &std::path::Path) -> Option<std::
     let out = std::process::Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(cached)
+        .args(["-f", "wav"])
         .arg(staging.path())
         .output();
     let valid = match &out {
