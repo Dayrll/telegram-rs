@@ -124,15 +124,19 @@ jobs:
       - name: Tarball Linux
         run: |
           mkdir -p dist
-          cp target/release/telegram-rs dist/telegram-rs
-          tar -C dist -czf dist/telegram-rs-linux-$(uname -m).tar.gz telegram-rs
+          cp target/release/telegram-rs target/release/telegram-rs-notifyd dist/
           cp install.sh dist/install.sh
           chmod +x dist/install.sh
+          tar -C dist -czf dist/telegram-rs-linux-$(uname -m).tar.gz \
+            telegram-rs telegram-rs-notifyd install.sh
 
       - name: AppImage - AppDir layout
         run: |
           rm -rf AppDir && mkdir -p AppDir/usr/bin
-          cp target/release/telegram-rs AppDir/usr/bin/telegram-rs
+          cp target/release/telegram-rs target/release/telegram-rs-notifyd AppDir/usr/bin/
+          # The daemon is bundled, but an AppImage installs no user service or
+          # autostart entry. Closed-app notifications require a user-installed
+          # systemd service or XDG autostart entry (for example, via install.sh).
           # AppImage runtime entry point (required for the image to launch)
           cat > AppDir/AppRun <<'EOF'
           #!/bin/sh
@@ -359,7 +363,9 @@ jobs:
           sudo -u builder cp \
             "${GITHUB_WORKSPACE}/dist/aur/PKGBUILD" \
             "${GITHUB_WORKSPACE}/dist/aur/telegram-rs.desktop" \
-            "${GITHUB_WORKSPACE}/dist/aur/telegram-rs.svg" .
+            "${GITHUB_WORKSPACE}/dist/aur/telegram-rs.svg" \
+            "${GITHUB_WORKSPACE}/dist/linux/telegram-rs-notifyd.service" \
+            "${GITHUB_WORKSPACE}/dist/linux/telegram-rs-notifyd.desktop" .
           sudo -u builder sed -i "s/^pkgver=.*/pkgver=${VERSION}/; s/^pkgrel=.*/pkgrel=1/" PKGBUILD
           # Recompute every sha256 (tarball + LICENSE move with the tag).
           sudo -u builder bash -c "cd /home/builder/pkg && updpkgsums && makepkg --printsrcinfo > .SRCINFO"

@@ -3,13 +3,13 @@
 # -------------------------------------------------------------------
 # Naming convention (mirrors dist/aur/ in the upstream repo):
 #   pkgname  = telegram-rs-bin  (AUR/pacman lowercase; -bin = prebuilt)
-#   Asset:   telegram-rs-linux-x86_64.tar.gz (contains ./telegram-rs)
-#   Binary:  /usr/bin/telegram-rs
+#   Asset:   telegram-rs-linux-x86_64.tar.gz (contains both binaries)
+#   Binaries: /usr/bin/telegram-rs and /usr/bin/telegram-rs-notifyd
 # Upstream CD (.github/workflows/aur.yml) bumps pkgver + sums on tags.
 # -------------------------------------------------------------------
 pkgname=telegram-rs-bin
 pkgver=0.8.1
-pkgrel=2
+pkgrel=3
 pkgdesc="Feather-light Telegram desktop client in Rust — real-time push, GPU rendering (prebuilt binary)"
 arch=('x86_64')
 url="https://github.com/MrChausson/telegram-rs"
@@ -26,16 +26,27 @@ source=(
     "${pkgname}-${pkgver}.tar.gz::https://github.com/MrChausson/telegram-rs/releases/download/v${pkgver}/telegram-rs-linux-x86_64.tar.gz"
     "telegram-rs.desktop"
     "telegram-rs.svg"
+    "telegram-rs-notifyd.service"
+    "telegram-rs-notifyd.desktop"
     "LICENSE::https://raw.githubusercontent.com/MrChausson/telegram-rs/v${pkgver}/LICENSE"
 )
 sha256sums=('733672d8fb9112b88b07b8af0bdd6fc7a7dbe855d62ac04a3fe689476a377025'
             '5f46ddc4cbfafa9bea3814e26822959a536fff89b1b1523acac5f00f80919b86'
             '29a54866c7f634ce95caffa7e76c95d69101dccb3f2fc3ffa7a1eecd0c9b2d04'
+            'e891a0e60f28803f0176fd261557f87ef9c39c6ea01c6555afe67e2ed575dc8d'
+            'ca3c0eb3363d13d327e6de658205f22789b3a176253beab4072c72adcc6f5e54'
             'c3a2f7bfcf59048b96659340e0c382112019916cad800354cc7a057589045a39')
 
 package() {
-    # Binary (quasi-static: glibc + alsa-lib are the only runtime deps).
+    # Binaries (quasi-static: glibc + alsa-lib are the only runtime deps).
     install -Dm755 "${srcdir}/telegram-rs" "${pkgdir}/usr/bin/telegram-rs"
+    install -Dm755 "${srcdir}/telegram-rs-notifyd" "${pkgdir}/usr/bin/telegram-rs-notifyd"
+
+    # User service and XDG autostart for background notifications.
+    install -Dm644 "${srcdir}/telegram-rs-notifyd.service" \
+        "${pkgdir}/usr/lib/systemd/user/telegram-rs-notifyd.service"
+    install -Dm644 "${srcdir}/telegram-rs-notifyd.desktop" \
+        "${pkgdir}/etc/xdg/autostart/telegram-rs-notifyd.desktop"
 
     # Menu entry + icon (Icon=telegram-rs resolves through hicolor).
     install -Dm644 "${srcdir}/telegram-rs.desktop" \
