@@ -321,7 +321,9 @@ pub struct State {
     /// Open context menu, if any.
     pub context_menu: Option<ContextMenu>,
     /// Row (into `messages`) showing the floating reaction strip, if any.
+    /// Derived from `react_msg_id` whenever the message layout changes.
     pub react_row: Option<usize>,
+    react_msg_id: Option<i32>,
     /// True when the reaction strip's "+" emoji picker grid is expanded.
     pub react_picker: bool,
     /// Message id being edited; its old text lives in `composer`.
@@ -347,8 +349,8 @@ pub struct State {
     pub confirm_leave: Option<(ConfirmKind, i64)>,
     /// Message the composer is replying to, if any.
     pub reply_target: Option<ReplyTarget>,
-    /// Index of the message being forwarded (chat-picker overlay open).
-    pub forward_pick: Option<usize>,
+    /// Id of the message being forwarded (chat-picker overlay open).
+    pub forward_pick: Option<i32>,
     /// A downloaded document the user asked to open (consumed by the shell
     /// layer, which launches the system opener).
     pub open_file: Option<String>,
@@ -608,6 +610,7 @@ impl State {
             typing: false,
             context_menu: None,
             react_row: None,
+            react_msg_id: None,
             react_picker: false,
             editing: None,
             create_menu_open: false,
@@ -773,6 +776,9 @@ impl State {
     /// that changes row heights/offsets (`messages` content or the context
     /// menu); the view rebuilds the metrics lazily on the next frame.
     pub fn invalidate_layout(&mut self) {
+        if let Some(id) = self.react_msg_id {
+            self.react_row = self.messages.iter().position(|m| m.id == id);
+        }
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
     }
 
@@ -1681,6 +1687,7 @@ impl State {
         }
         self.context_menu = None;
         if self.react_row.take().is_some() || self.react_picker {
+            self.react_msg_id = None;
             self.react_picker = false;
             self.invalidate_layout();
             return; // reaction strip (and expandable picker) closed itself
@@ -1754,26 +1761,25 @@ impl State {
         let Some(menu) = self.context_menu.take() else {
             return;
         };
-        if self.messages.get(menu.row).is_none() {
+        let Some(m) = self.messages.get(menu.row) else {
             return;
-        }
-        self.forward_pick = Some(menu.row);
+        };
+        self.forward_pick = Some(m.id);
         self.invalidate_layout();
     }
 
     /// Confirms a forward into `to_chat` (chat-picker selection).
     pub fn forward_to(&mut self, to_chat: i64) {
-        let Some(row) = self.forward_pick.take() else {
+        let Some(msg_id) = self.forward_pick.take() else {
             return;
         };
-        let from_chat = match self.open_chat {
-            Some(id) => id,
-            None => return,
+        let Some(from_chat) = self.open_chat else {
+            return;
         };
-        if let Some(m) = self.messages.get(row) {
+        if self.messages.iter().any(|m| m.id == msg_id) {
             let _ = self.req_tx.send(Request::ForwardMessage {
                 from_chat,
-                msg_id: m.id,
+                msg_id,
                 to_chat,
             });
         }
@@ -1869,6 +1875,7 @@ impl State {
             return;
         };
         self.react_row = Some(menu.row);
+        self.react_msg_id = self.messages.get(menu.row).map(|m| m.id);
         self.react_picker = false;
         self.invalidate_layout();
     }
@@ -1877,15 +1884,15 @@ impl State {
     /// the message under the strip, then close it. The chip is echoed
     /// optimistically so it appears immediately, before the server round-trip.
     pub fn react(&mut self, emoji: &str) {
-        let Some(row) = self.react_row.take() else {
+        self.react_row = None;
+        let Some(msg_id) = self.react_msg_id.take() else {
             return;
         };
         self.react_picker = false;
-        let Some(m) = self.messages.get(row) else {
+        let Some(row) = self.messages.iter().position(|m| m.id == msg_id) else {
             self.invalidate_layout();
             return;
         };
-        let msg_id = m.id;
 
         // Optimistic local toggle (added if not already chosen by us, removed
         // otherwise), mirroring the server's reaction semantics.
@@ -1923,6 +1930,7 @@ impl State {
     /// Close the reaction strip (and any expanded picker) without reacting.
     pub fn close_react(&mut self) {
         if self.react_row.take().is_some() || self.react_picker {
+            self.react_msg_id = None;
             self.react_picker = false;
             self.invalidate_layout();
         }
@@ -2548,6 +2556,9 @@ impl State {
         self.scroll_to_bottom = false;
         // Overlays + one-shot interactions.
         self.context_menu = None;
+        self.react_row = None;
+        self.react_msg_id = None;
+        self.react_picker = false;
         self.editing = None;
         self.composer.clear();
         self.drafts.clear();
@@ -2920,6 +2931,7 @@ impl State {
         self.editing = None;
         self.context_menu = None;
         self.react_row = None;
+        self.react_msg_id = None;
         self.react_picker = false;
         self.reply_target = None;
         self.forward_pick = None;
@@ -2959,6 +2971,9 @@ impl State {
         self.messages.clear();
         self.editing = None;
         self.context_menu = None;
+        self.react_row = None;
+        self.react_msg_id = None;
+        self.react_picker = false;
         self.pinned_id = None;
         self.info_open = false;
         self.chat_info = None;
@@ -3846,7 +3861,7 @@ mod tests {
         }];
         state.open_context(1); // forward my own message (id 2)
         state.context_forward();
-        assert_eq!(state.forward_pick, Some(1));
+        assert_eq!(state.forward_pick, Some(2));
 
         state.forward_to(7);
         let reqs = drain(&mut req_rx);
@@ -3859,6 +3874,28 @@ mod tests {
             })
         ));
         assert!(state.forward_pick.is_none(), "picker closes after send");
+    }
+
+    #[test]
+    fn forward_and_reaction_survive_row_reordering() {
+        let (mut state, mut req_rx) = demo_state();
+        state.open_context(1);
+        state.context_forward();
+        state.messages.insert(0, MsgRow::text(9, "older", 50, false));
+        state.forward_to(7);
+        assert!(drain(&mut req_rx).iter().any(|r| matches!(
+            r,
+            Request::ForwardMessage { msg_id: 2, .. }
+        )));
+
+        state.open_context(2);
+        state.context_react();
+        state.messages.insert(0, MsgRow::text(8, "older still", 40, false));
+        state.react("👍");
+        assert!(drain(&mut req_rx).iter().any(|r| matches!(
+            r,
+            Request::SendReaction { msg_id: 2, .. }
+        )));
     }
 
     #[test]
@@ -4724,7 +4761,8 @@ mod tests {
     fn reacting_echoes_the_chip_optimistically() {
         let (mut state, mut req_rx) = demo_state();
         // Open the reaction strip on the second row (own message, id 2).
-        state.react_row = Some(1);
+        state.open_context(1);
+        state.context_react();
         assert!(state.messages[1].reactions.is_empty());
         state.react("👍");
         // The chip appears immediately (no server round-trip needed).
@@ -4739,7 +4777,8 @@ mod tests {
             .try_recv()
             .is_ok_and(|r| matches!(r, Request::SendReaction { msg_id: 2, emoji, .. } if emoji == "👍")));
         // Pick the same emoji again => optimistically removed (server semantics).
-        state.react_row = Some(1);
+        state.open_context(1);
+        state.context_react();
         state.react("👍");
         assert!(state
             .messages
