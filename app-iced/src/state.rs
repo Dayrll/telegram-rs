@@ -2757,6 +2757,7 @@ impl State {
         self.search_hits.clear();
         self.search_pending = false;
         self.search_request_id = None;
+        self.pending_jump_id = None;
         self.scroll_target = None;
         // Settings panel (profile/sessions inputs).
         self.settings_open = false;
@@ -3188,7 +3189,6 @@ impl State {
         self.search_hits.clear();
         self.search_pending = false;
         self.search_request_id = None;
-        self.pending_jump_id = None;
     }
 
     /// The search field changed: update the query and re-run (the network
@@ -3228,8 +3228,13 @@ impl State {
             if let Some(y) = self.message_top_of(hit.row.id) {
                 self.scroll_to_bottom = false;
                 self.scroll_target = Some(y);
+            } else if self.messages.iter().any(|m| m.id == hit.row.id) {
+                // Loaded, but the layout cache is cold: retain the id until
+                // the post-view scroll handoff can resolve its new metrics.
+                self.pending_jump_id = Some(hit.row.id);
+                self.scroll_to_bottom = false;
             } else {
-                // Not in the loaded window (or cache cold): head to bottom.
+                // Outside the loaded history window: head to bottom.
                 self.scroll_to_bottom = true;
             }
             self.close_search();
@@ -3238,8 +3243,8 @@ impl State {
         }
         // Different chat: open it; if the message is not in the (capped)
         // history the scroll naturally lands at the bottom.
-        self.pending_jump_id = Some(hit.row.id);
         self.open_chat(hit.chat_id);
+        self.pending_jump_id = Some(hit.row.id);
         self.close_search();
     }
 
@@ -3269,15 +3274,19 @@ impl State {
     /// scrollable scroll). Also resolves `pending_jump_id` once the history
     /// arrived.
     pub fn take_scroll_target(&mut self) -> Option<f32> {
+        // The shell calls this after building the view, when a cold layout
+        // cache has finally been rebuilt for the newly arrived history.
+        self.resolve_pending_jump();
         self.scroll_target.take()
     }
 
     /// After `open_chat`, `Messages` arrives: try to resolve a pending jump.
     fn resolve_pending_jump(&mut self) {
-        let Some(id) = self.pending_jump_id.take() else {
+        let Some(id) = self.pending_jump_id else {
             return;
         };
         if let Some(y) = self.message_top_of(id) {
+            self.pending_jump_id = None;
             self.scroll_to_bottom = false;
             self.scroll_target = Some(y);
         }
@@ -4365,6 +4374,35 @@ mod tests {
         assert!(!state.search_open());
         let reqs = drain(&mut req_rx);
         assert!(reqs.iter().any(|r| matches!(r, Request::OpenChat { id: 7 })));
+    }
+
+    #[test]
+    fn global_jump_survives_open_close_and_cold_layout() {
+        let (mut state, _) = demo_state();
+        state.open_search(SearchMode::Global);
+        state.search_changed("ping".into());
+        let request_id = state.search_request_id.unwrap();
+        state.on_message(UiMessage::SearchResults {
+            id: None,
+            query: "ping".into(),
+            request_id,
+            hits: vec![SearchHit {
+                chat_id: 7,
+                chat_title: "Other".into(),
+                row: MsgRow::text(9, "ping", 400, false),
+            }],
+        });
+        state.click_search_hit(0);
+        assert_eq!(state.pending_jump_id, Some(9));
+        state.on_message(UiMessage::Messages {
+            id: 7,
+            title: "Other".into(),
+            rows: vec![MsgRow::text(9, "ping", 400, false)],
+        });
+        assert_eq!(state.pending_jump_id, Some(9), "cold cache retains the target");
+        crate::messages_list(&state, 800.0, 600.0);
+        assert!(state.take_scroll_target().is_some());
+        assert_eq!(state.pending_jump_id, None);
     }
 
     #[test]
