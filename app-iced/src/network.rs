@@ -2334,6 +2334,18 @@ impl Downloads {
         while tasks.join_next().await.is_some() {}
     }
 
+    async fn clear(&self) {
+        // Join before deleting files: aborted tasks cannot recreate cache
+        // entries or emit late Ready events after CacheCleared.
+        self.shutdown().await;
+        self.photos.lock().unwrap().clear();
+        self.docs.lock().unwrap().clear();
+        self.stickers.lock().unwrap().clear();
+        self.sticker_refs.lock().unwrap().clear();
+        self.thumbs.lock().unwrap().clear();
+        clear_cache_dirs(&self.cache);
+    }
+
     fn path(&self, chat_id: i64, msg_id: i32) -> Option<String> {
         self.photos.lock().unwrap().get(&(chat_id, msg_id)).cloned()
     }
