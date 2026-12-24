@@ -58,6 +58,14 @@ pub fn animated_frame(path: &Path) -> Option<image::Handle> {
     MANAGER.as_ref().and_then(|manager| manager.frame(path))
 }
 
+/// Drops decoded and negative entries after the on-disk media cache is wiped.
+/// Pending decodes carry a generation so their stale results cannot refill it.
+pub fn clear_cache() {
+    if let Some(manager) = MANAGER.as_ref() {
+        lock(&manager.state).clear();
+    }
+}
+
 /// Subscription hint: true while a current-view decode is pending or decoded.
 pub fn has_animations() -> bool {
     MANAGER
@@ -65,9 +73,32 @@ pub fn has_animations() -> bool {
         .is_some_and(|manager| lock(&manager.state).has_animations())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AnimationKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl AnimationKey {
+    fn new(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+struct AnimationJob {
+    key: AnimationKey,
+    generation: u64,
+}
+
 struct Manager {
     state: Arc<Mutex<State>>,
-    jobs: SyncSender<PathBuf>,
+    jobs: SyncSender<AnimationJob>,
 }
 
 impl Manager {
@@ -93,57 +124,59 @@ impl Manager {
     }
 
     fn frame(&self, path: &Path) -> Option<image::Handle> {
-        {
+        let key = AnimationKey::new(path)?;
+        let job = {
             let mut state = lock(&self.state);
-            state.visible.insert(path.to_path_buf());
-            if let Some(handle) = state.cached_frame(path) {
+            state.visible.insert(key.clone());
+            if let Some(handle) = state.cached_frame(&key) {
                 return Some(handle);
             }
-            if state.failed.contains(path) || state.pending.contains(path) {
+            if state.failed.contains_key(&key) || state.pending.contains(&key) {
                 return None;
             }
-            state.pending.insert(path.to_path_buf());
-        }
+            state.pending.insert(key.clone());
+            AnimationJob { key, generation: state.generation }
+        };
 
-        if let Err(error) = self.jobs.try_send(path.to_path_buf()) {
-            let (path, disconnected) = match error {
-                TrySendError::Full(path) => (path, false),
-                TrySendError::Disconnected(path) => (path, true),
+        if let Err(error) = self.jobs.try_send(job) {
+            let (job, disconnected) = match error {
+                TrySendError::Full(job) => (job, false),
+                TrySendError::Disconnected(job) => (job, true),
             };
             let mut state = lock(&self.state);
-            state.pending.remove(&path);
+            state.pending.remove(&job.key);
             if disconnected {
-                state.failed.insert(path);
+                state.note_failed(job.key);
             }
         }
         None
     }
 }
 
-fn worker(receiver: Arc<Mutex<Receiver<PathBuf>>>, state: Arc<Mutex<State>>) {
+fn worker(receiver: Arc<Mutex<Receiver<AnimationJob>>>, state: Arc<Mutex<State>>) {
     loop {
         // Hold the receiver lock only while accepting a job, not while decoding.
         let job = lock(&receiver).recv();
-        let Ok(path) = job else {
+        let Ok(job) = job else {
             return;
         };
-        let decoded = std::panic::catch_unwind(|| decode(&path))
+        let decoded = std::panic::catch_unwind(|| decode(&job.key.path))
             .ok()
             .flatten();
-        lock(&state).finish(path, decoded);
+        lock(&state).finish(job, decoded);
     }
 }
 
 #[derive(Default)]
 struct State {
-    cache: HashMap<PathBuf, DecodedAnimation>,
-    pending: HashSet<PathBuf>,
-    visible: HashSet<PathBuf>,
-    // Bad downloads never become good in place; avoiding retries also prevents
-    // a malformed visible sticker from monopolizing a worker on every frame.
-    failed: HashSet<PathBuf>,
+    cache: HashMap<AnimationKey, DecodedAnimation>,
+    pending: HashSet<AnimationKey>,
+    visible: HashSet<AnimationKey>,
+    // Negative entries use the same file identity and are bounded separately.
+    failed: HashMap<AnimationKey, u64>,
     decoded_bytes: usize,
     use_clock: u64,
+    generation: u64,
 }
 
 impl State {
@@ -153,10 +186,10 @@ impl State {
             .any(|path| self.pending.contains(path) || self.cache.contains_key(path))
     }
 
-    fn cached_frame(&mut self, path: &Path) -> Option<image::Handle> {
+    fn cached_frame(&mut self, key: &AnimationKey) -> Option<image::Handle> {
         self.use_clock = self.use_clock.wrapping_add(1);
         let use_clock = self.use_clock;
-        let animation = self.cache.get_mut(path)?;
+        let animation = self.cache.get_mut(key)?;
         animation.last_used = use_clock;
         let index = frame_index(
             animation.frames.len(),
@@ -166,10 +199,38 @@ impl State {
         animation.frames.get(index).cloned()
     }
 
-    fn finish(&mut self, path: PathBuf, decoded: Option<DecodedAnimation>) {
-        self.pending.remove(&path);
+    fn note_failed(&mut self, key: AnimationKey) {
+        const FAILED_CAPACITY: usize = 256;
+        self.use_clock = self.use_clock.wrapping_add(1);
+        self.failed.insert(key, self.use_clock);
+        while self.failed.len() > FAILED_CAPACITY {
+            let Some(oldest) = self
+                .failed
+                .iter()
+                .min_by_key(|(_, used)| **used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.failed.remove(&oldest);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cache.clear();
+        self.failed.clear();
+        self.visible.clear();
+        self.decoded_bytes = 0;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn finish(&mut self, job: AnimationJob, decoded: Option<DecodedAnimation>) {
+        self.pending.remove(&job.key);
+        if job.generation != self.generation {
+            return;
+        }
         let Some(decoded) = decoded else {
-            self.failed.insert(path);
+            self.note_failed(job.key);
             return;
         };
 
@@ -177,7 +238,7 @@ impl State {
         let mut decoded = decoded;
         decoded.last_used = self.use_clock;
         self.decoded_bytes = self.decoded_bytes.saturating_add(decoded.bytes);
-        if let Some(previous) = self.cache.insert(path, decoded) {
+        if let Some(previous) = self.cache.insert(job.key, decoded) {
             self.decoded_bytes = self.decoded_bytes.saturating_sub(previous.bytes);
         }
 
@@ -471,16 +532,16 @@ mod tests {
     #[test]
     fn cache_is_lru_and_byte_bounded() {
         let mut state = State::default();
-        let a = PathBuf::from("a.tgs");
-        let b = PathBuf::from("b.tgs");
-        let c = PathBuf::from("c.tgs");
-        state.finish(a.clone(), Some(test_animation(CACHE_BYTES / 2)));
-        state.finish(b.clone(), Some(test_animation(CACHE_BYTES / 2)));
+        let a = test_key("a.tgs", 1);
+        let b = test_key("b.tgs", 1);
+        let c = test_key("c.tgs", 1);
+        state.finish(test_job(a.clone()), Some(test_animation(CACHE_BYTES / 2)));
+        state.finish(test_job(b.clone()), Some(test_animation(CACHE_BYTES / 2)));
         assert!(state.cache.contains_key(&a));
         assert!(state.cached_frame(&b).is_some());
         state.cached_frame(&a);
 
-        state.finish(c, Some(test_animation(CACHE_BYTES / 2)));
+        state.finish(test_job(c), Some(test_animation(CACHE_BYTES / 2)));
         assert!(state.decoded_bytes <= CACHE_BYTES);
         assert!(state.cache.contains_key(&a));
         assert!(!state.cache.contains_key(&b));
@@ -489,13 +550,16 @@ mod tests {
     #[test]
     fn failed_decodes_are_negative_cached_without_rgba_bytes() {
         let mut state = State::default();
-        let path = PathBuf::from("bad.tgs");
-        state.pending.insert(path.clone());
-        state.finish(path.clone(), None);
-        assert!(state.failed.contains(&path));
-        assert!(!state.pending.contains(&path));
+        let key = test_key("bad.tgs", 1);
+        state.pending.insert(key.clone());
+        state.finish(test_job(key.clone()), None);
+        assert!(state.failed.contains_key(&key));
+        assert!(!state.pending.contains(&key));
         assert_eq!(state.decoded_bytes, 0);
-        assert!(state.cached_frame(&path).is_none());
+        assert!(state.cached_frame(&key).is_none());
+
+        let replacement = test_key("bad.tgs", 2);
+        assert!(!state.failed.contains_key(&replacement));
     }
 
     #[test]
@@ -505,20 +569,48 @@ mod tests {
             state: Arc::new(Mutex::new(State::default())),
             jobs,
         };
-        let visible = PathBuf::from("visible.tgs");
+        let visible = std::env::temp_dir().join(format!(
+            "telegram-rs-animation-visible-{}.tgs",
+            std::process::id()
+        ));
         let off_screen = PathBuf::from("off-screen.tgs");
         lock(&manager.state).finish(
-            off_screen.clone(),
+            test_job(test_key(off_screen.to_str().unwrap(), 1)),
             Some(test_animation(FRAME_BYTES)),
         );
         assert!(!lock(&manager.state).has_animations());
 
+        std::fs::write(&visible, b"sticker").unwrap();
         assert!(manager.frame(&visible).is_none());
         assert!(lock(&manager.state).has_animations());
         lock(&manager.state).visible.clear();
         assert!(!lock(&manager.state).has_animations());
-        lock(&manager.state).visible.insert(off_screen);
+        lock(&manager.state).visible.insert(test_key(off_screen.to_str().unwrap(), 1));
         assert!(lock(&manager.state).has_animations());
+        let _ = std::fs::remove_file(visible);
+    }
+
+    #[test]
+    fn clear_rejects_pending_results_from_the_old_generation() {
+        let mut state = State::default();
+        let key = test_key("sticker.tgs", 1);
+        state.pending.insert(key.clone());
+        state.clear();
+        state.finish(test_job(key), Some(test_animation(FRAME_BYTES)));
+        assert!(state.cache.is_empty());
+        assert_eq!(state.decoded_bytes, 0);
+    }
+
+    fn test_key(path: &str, len: u64) -> AnimationKey {
+        AnimationKey {
+            path: PathBuf::from(path),
+            len,
+            modified: None,
+        }
+    }
+
+    fn test_job(key: AnimationKey) -> AnimationJob {
+        AnimationJob { key, generation: 0 }
     }
 
     fn test_animation(bytes: usize) -> DecodedAnimation {

@@ -7,6 +7,7 @@
 //! A library target (`app_iced`) is exposed so the `benches/frame.rs`
 //! performance harness can drive the exact same view code headlessly.
 
+mod animated;
 pub mod audio;
 pub mod bridge;
 pub mod emoji;
@@ -5188,9 +5189,10 @@ fn avatar_circle(photo: Option<&str>, title: &str, size: f32) -> Element<'static
 fn circular_avatar_handle(path: &str, size: f32) -> Option<image::Handle> {
     use std::sync::Mutex;
 
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<(String, u32), image::Handle>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+struct AvatarEntry {
+    handle: Option<image::Handle>,
+    last_used: u64,
+}
 
     // Render at 2x so the circle stays crisp on HiDPI displays.
     let px = ((size * 2.0).round() as u32).max(8);
