@@ -16,5 +16,7 @@ serde = { version = "1", features = ["derive"] }
 bincode = "1"
 futures-core = { version = "0.3", default-features = false }
 chacha20poly1305 = { version = "0.11", features = ["rand_core"] }
-keyring = "4"
+# 4.2's optional database store resolves to libsql 0.10, whose build script
+# rejects the cross-Linux target used by the remote build worker.
+keyring = "=4.1.0"
 zeroize = "1"
