@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Upgraded Grammers to the maintained Codeberg repository at Telegram schema
   layer 237, including the new session trait, update stream, and sticker model.
 
+### Fixed
+- Scoped live events, searches, errors, drafts, uploads, reactions and read
+  receipts to their account, chat and request; preserved pending sends across
+  history refreshes and made topic views consistent.
+- Made cache clearing and logout wait for background work, prevented stale QR
+  login completions, retained cached avatars, and stopped dropping updates
+  during startup.
+- Corrected message virtualization, tray Open/Quit wakeups, scroll metrics,
+  media staging, request ID generation, session/keyring concurrency and atomic
+  file durability.
+
 ### Security
 - Encrypted Telegram session files with account-bound XChaCha20-Poly1305 keys
   in the OS keyring, migrated legacy plaintext sessions, and made session and
