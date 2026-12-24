@@ -502,6 +502,8 @@ pub enum UiMessage {
     },
     /// The media upload finished; the server echo will replace the row.
     UploadDone { chat_id: i64, token: u64 },
+    /// The media upload failed; its optimistic row must not look sent.
+    UploadFailed { chat_id: i64, token: u64 },
     /// A chat was marked read (server-side), so the local badge can clear.
     ChatRead { id: i64 },
     /// Another device read a chat: sync its unread badge.

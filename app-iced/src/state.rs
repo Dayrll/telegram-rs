@@ -1259,6 +1259,14 @@ impl State {
                     }
                 }
             }
+            UiMessage::UploadFailed { chat_id, token } => {
+                if self.open_chat != Some(chat_id) {
+                    return;
+                }
+                self.messages.retain(|m| m.upload_token != Some(token));
+                self.topic_all_messages.retain(|m| m.upload_token != Some(token));
+                self.invalidate_layout();
+            }
             UiMessage::SearchResults { id, query, hits } => {
                 // Guard races: only apply if the search UI is still open and
                 // matches the response's mode/query.
@@ -4011,6 +4019,20 @@ mod tests {
         let merged = state.messages.last().unwrap();
         assert_eq!(merged.id, 777);
         assert_eq!(merged.uploading, None);
+    }
+
+    #[test]
+    fn failed_media_send_removes_only_its_optimistic_row() {
+        let (mut state, _) = demo_state();
+        state.send_media("/tmp/first.png".into());
+        state.send_media("/tmp/second.png".into());
+        let token = state.messages.iter().find_map(|m| m.upload_token).unwrap();
+
+        state.on_message(UiMessage::UploadFailed { chat_id: 42, token });
+
+        assert_eq!(state.messages.len(), 3);
+        assert!(state.messages.iter().all(|m| m.upload_token != Some(token)));
+        assert!(state.messages.iter().any(|m| m.upload_token.is_some()));
     }
 
     #[test]

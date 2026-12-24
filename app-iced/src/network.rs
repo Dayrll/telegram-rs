@@ -3997,7 +3997,7 @@ fn spawn_upload(
                 let _ = ui_tx.send(UiMessage::UploadDone { chat_id, token });
             }
             Err(e) => {
-                let _ = ui_tx.send(UiMessage::UploadDone { chat_id, token });
+                let _ = ui_tx.send(UiMessage::UploadFailed { chat_id, token });
                 let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
             }
         }
