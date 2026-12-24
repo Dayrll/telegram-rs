@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{bail, Context, Result};
+use crate::error::{Context, Error, Request, Result};
 use grammers_client::media::Downloadable;
 use grammers_client::message::InputMessage;
 use grammers_client::tl;
@@ -236,7 +236,7 @@ impl Telegram {
         cache_dir: &Path,
     ) -> Result<PathBuf> {
         let extension = extension_for_mime(&document.mime_type)
-            .ok_or_else(|| anyhow::anyhow!("unsupported custom emoji MIME type"))?;
+            .ok_or_else(|| Error::invalid_input("unsupported custom emoji MIME type"))?;
         ensure_private_dir(cache_dir).context("creating custom emoji cache")?;
         let cached = cache_dir.join(format!("{}.{extension}", document.document_id()));
         if cached.exists() {
@@ -250,7 +250,9 @@ impl Telegram {
             fs::remove_file(&cached)?;
         }
         if document.size <= 0 || document.size as u64 > CUSTOM_EMOJI_MAX_BYTES {
-            bail!("custom emoji size is invalid or exceeds 4 MiB");
+            return Err(Error::invalid_input(
+                "custom emoji size is invalid or exceeds 4 MiB",
+            ));
         }
 
         let downloadable = CustomEmojiDownload {
@@ -261,17 +263,17 @@ impl Telegram {
         let (temporary, mut file) = create_cache_temp(cache_dir, document.document_id())?;
         let result = async {
             let mut written = 0u64;
-            while let Some(chunk) = download.next().await? {
+            while let Some(chunk) = download.next().await.request()? {
                 written = written
                     .checked_add(chunk.len() as u64)
-                    .ok_or_else(|| anyhow::anyhow!("custom emoji size overflow"))?;
+                    .ok_or_else(|| Error::invalid_input("custom emoji size overflow"))?;
                 if written > CUSTOM_EMOJI_MAX_BYTES {
-                    bail!("custom emoji exceeds 4 MiB");
+                    return Err(Error::invalid_input("custom emoji exceeds 4 MiB"));
                 }
                 file.write_all(&chunk)?;
             }
             if written == 0 {
-                bail!("custom emoji document is empty");
+                return Err(Error::telegram("custom emoji document is empty"));
             }
             file.sync_all()?;
             fs::rename(&temporary, &cached)?;

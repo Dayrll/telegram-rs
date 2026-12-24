@@ -5,7 +5,7 @@
 use std::io::Read as _;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Error, Request, Result};
 use grammers_client::media::{Downloadable, Media, Photo, PhotoSize};
 use grammers_client::tl;
 use grammers_client::Client;
@@ -43,7 +43,7 @@ impl DownloadFile {
             .checked_add(chunk.len() as u64)
             .context("download size overflow")?;
         if self.size > MAX_DOWNLOAD_SIZE {
-            anyhow::bail!("download exceeds Telegram's 4 GiB limit");
+            return Err(Error::invalid_input("download exceeds Telegram's 4 GiB limit"));
         }
         self.output.write_all(chunk)?;
         Ok(())
@@ -65,7 +65,7 @@ async fn download_to_file(
 ) -> Result<bool> {
     let mut output = DownloadFile::new(destination)?;
     let mut download = client.iter_download(downloadable);
-    while let Some(chunk) = download.next().await? {
+    while let Some(chunk) = download.next().await.request()? {
         output.write_chunk(&chunk)?;
     }
     output.finish()
@@ -78,10 +78,15 @@ fn cached_media_file(path: &std::path::Path) -> Result<Option<std::path::PathBuf
         Err(error) => return Err(error.into()),
     };
     if !metadata.is_file() {
-        anyhow::bail!("cached media path is not a regular file: {}", path.display());
+        return Err(Error::invalid_input(format!(
+            "cached media path is not a regular file: {}",
+            path.display()
+        )));
     }
     if metadata.len() > MAX_DOWNLOAD_SIZE {
-        anyhow::bail!("cached media exceeds Telegram's 4 GiB limit");
+        return Err(Error::invalid_input(
+            "cached media exceeds Telegram's 4 GiB limit",
+        ));
     }
     if metadata.len() == 0 {
         std::fs::remove_file(path)?;
@@ -136,7 +141,7 @@ impl Telegram {
     pub async fn get_dialogs(&self) -> Result<Vec<ChatInfo>> {
         let mut dialogs = self.client.iter_dialogs();
         let mut out = Vec::new();
-        while let Some(dialog) = dialogs.next().await? {
+        while let Some(dialog) = dialogs.next().await.request()? {
             let id = dialog.peer_id();
             let title = dialog.peer().name().unwrap_or("Unknown").to_string();
             let unread_count = match &dialog.raw {
@@ -170,7 +175,7 @@ impl Telegram {
     ) -> Result<Vec<MessageInfo>> {
         let mut it = self.client.iter_messages(*peer).limit(limit);
         let mut out = Vec::new();
-        while let Some(msg) = it.next().await? {
+        while let Some(msg) = it.next().await.request()? {
             out.push(message_info(&msg));
         }
         out.reverse();
@@ -249,7 +254,7 @@ impl Telegram {
     ) -> Result<Vec<MessageInfo>> {
         let mut it = self.client.search_messages(*peer).query(query).limit(limit);
         let mut out = Vec::new();
-        while let Some(msg) = it.next().await? {
+        while let Some(msg) = it.next().await.request()? {
             out.push(message_info(&msg));
         }
         Ok(out)
@@ -260,7 +265,7 @@ impl Telegram {
     pub async fn search_global(&self, query: &str, limit: usize) -> Result<Vec<GlobalHit>> {
         let mut it = self.client.search_all_messages().query(query).limit(limit);
         let mut out = Vec::new();
-        while let Some(msg) = it.next().await? {
+        while let Some(msg) = it.next().await.request()? {
             let Some(peer) = msg.peer() else {
                 continue;
             };
@@ -376,7 +381,8 @@ impl Telegram {
                 top_msg_id: None,
                 action,
             })
-            .await?;
+            .await
+            .request()?;
         Ok(())
     }
 
@@ -786,7 +792,7 @@ impl Telegram {
         self.client
             .upload_stream(&mut reader, size as usize, name)
             .await
-            .map_err(|e| anyhow::anyhow!("upload failed: {e}"))
+            .map_err(|error| Error::request_with(format!("upload failed: {error}"), error))
     }
 
     /// Creates a basic group chat titled `title`, inviting `users`.
@@ -827,7 +833,7 @@ impl Telegram {
         let updates = match res {
             tl::enums::messages::InvitedUsers::Users(i) => i.updates,
         };
-        created_chat_id(updates).context("created chat not found in response")
+        created_chat_id(updates).ok_or_else(|| Error::telegram("created chat not found in response"))
     }
 
     /// Creates a channel (`megagroup=false`) or a supergroup
@@ -848,7 +854,7 @@ impl Telegram {
             })
             .await
             .context("creating channel")?;
-        created_chat_id(res).context("created channel not found in response")
+        created_chat_id(res).ok_or_else(|| Error::telegram("created channel not found in response"))
     }
 
     /// Leaves a chat: channels/supergroups via `channels.leaveChannel`,
@@ -894,7 +900,7 @@ impl Telegram {
                     .await
                     .context("renaming chat")?;
             }
-            _ => anyhow::bail!("only groups and channels can be renamed"),
+            _ => return Err(Error::invalid_input("only groups and channels can be renamed")),
         }
         Ok(())
     }
@@ -1132,7 +1138,7 @@ impl Telegram {
                 // Single-constructor type: the payload is always `Full`.
                 let tl::enums::messages::ChatFull::Full(f) = full;
                 let tl::enums::ChatFull::Full(chat) = f.full_chat else {
-                    anyhow::bail!("unexpected chat payload for a basic group");
+                    return Err(Error::telegram("unexpected chat payload for a basic group"));
                 };
                 let members_count = match &chat.participants {
                     tl::enums::ChatParticipants::Participants(p) => {
@@ -1395,7 +1401,9 @@ impl Telegram {
             .await
             .context("revoking session")?;
         if !ok {
-            anyhow::bail!("session {hash} could not be revoked");
+            return Err(Error::telegram(format!(
+                "session {hash} could not be revoked"
+            )));
         }
         Ok(())
     }

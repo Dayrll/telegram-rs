@@ -4,7 +4,7 @@
 //! to groups, and phone calls — each as one of three presets (Everyone /
 //! Contacts / Nobody) mapped onto Telegram's `InputPrivacyRule`s.
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use grammers_client::tl::enums::{self, InputPrivacyKey, InputPrivacyRule, PrivacyRule};
 use grammers_client::tl::functions::account;
 

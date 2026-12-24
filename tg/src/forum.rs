@@ -30,7 +30,7 @@
 //!   (`Update::NewMessage(MessageService {action: TopicCreate, …})`), whose
 //!   id is the new topic id (see [`Telegram::create_topic`]).
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use grammers_client::tl;
 use grammers_session::types::PeerRef;
 

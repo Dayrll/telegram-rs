@@ -5,7 +5,7 @@
 //! crowding one module; this is still the same type, just another
 //! `impl` block.
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Error, Result};
 use grammers_client::client::{LoginToken, PasswordToken, SignInError};
 use grammers_client::tl;
 use grammers_client::Client;
@@ -46,12 +46,12 @@ impl Telegram {
         &self,
         password_token: PasswordToken,
         password: &str,
-    ) -> Result<Result<(), PasswordToken>, anyhow::Error> {
+    ) -> Result<Result<(), PasswordToken>> {
         match self.client().check_password(password_token, password).await {
             Ok(_) => Ok(Ok(())),
             Err(SignInError::InvalidPassword(new_token)) => Ok(Err(new_token)),
             Err(SignInError::PasswordRequired(new_token)) => Ok(Err(new_token)),
-            Err(e) => Err(anyhow::anyhow!("2FA sign in: {e}")),
+            Err(e) => Err(Error::request_with(format!("2FA sign in: {e}"), e)),
         }
     }
 

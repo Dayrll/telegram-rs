@@ -9,7 +9,7 @@
 //! Both take an `InputPeer` (built from the chat's `PeerRef` via `.into()`, the
 //! same trick `client.rs:set_typing` already uses) and return `Bool` on success.
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Error, Result};
 use grammers_session::types::PeerRef;
 
 use super::client::Telegram;
@@ -27,7 +27,7 @@ impl Telegram {
             .await
             .context("blocking user")?;
         if matches!(result, grammers_client::tl::enums::Bool::False) {
-            anyhow::bail!("blocking user was rejected");
+            return Err(Error::telegram("blocking user was rejected"));
         }
         Ok(())
     }
@@ -43,7 +43,7 @@ impl Telegram {
             .await
             .context("unblocking user")?;
         if matches!(result, grammers_client::tl::enums::Bool::False) {
-            anyhow::bail!("unblocking user was rejected");
+            return Err(Error::telegram("unblocking user was rejected"));
         }
         Ok(())
     }

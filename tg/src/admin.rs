@@ -18,7 +18,7 @@
 //! the user is out but may rejoin (the same trick grammers' own
 //! `kick_participant` uses with its 60 s variant).
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use grammers_client::tl;
 use grammers_session::types::{PeerAuth, PeerId, PeerRef};
 
@@ -99,7 +99,7 @@ impl Telegram {
             .await
             .context("resolving user")?
         else {
-            anyhow::bail!("resolved peer is not a user");
+            return Err(crate::Error::telegram("resolved peer is not a user"));
         };
         user.to_ref().await.context("resolved user has no access hash")
     }
