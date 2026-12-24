@@ -2477,6 +2477,11 @@ impl State {
             m.doc_path = optimistic.doc_path;
             m.sticker_path = optimistic.sticker_path;
             m.uploading = None;
+            let row = rows.remove(i);
+            let pos = rows.iter().position(|m| {
+                m.id == 0 || (row.date, row.id) < (m.date, m.id)
+            });
+            rows.insert(pos.unwrap_or(rows.len()), row);
             return;
         }
 
@@ -2886,7 +2891,6 @@ impl State {
             self.invalidate_layout();
             return;
         } else if let Some(id) = self.open_chat {
-            let reply_to = self.reply_target.take().map(|r| r.msg_id);
             // Optimistic local send: the id and date are unknown (incoming
             // updates will provide them). Kept in the full history and in
             // the topic-filtered view alike.
@@ -2897,6 +2901,7 @@ impl State {
                     return;
                 }
             };
+            let reply_to = self.reply_target.take().map(|r| r.msg_id);
             let row = MsgRow {
                 reply_to: reply_to.or(self.topic_selected),
                 reply_to_top: self.topic_selected,
@@ -3647,6 +3652,23 @@ mod tests {
     }
 
     #[test]
+    fn correlated_echo_takes_its_server_chronological_position() {
+        let (mut state, _) = demo_state();
+        state.messages.push(MsgRow {
+            random_id: Some(10),
+            ..MsgRow::text(0, "pending", 0, true)
+        });
+        State::merge_new_message(&mut state.messages, MsgRow {
+            random_id: Some(10),
+            ..MsgRow::text(3, "sent", 150, true)
+        });
+        assert_eq!(
+            state.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+    }
+
+    #[test]
     fn new_message_appends_and_clears_typing() {
         let (mut state, _) = demo_state();
         state.typing = true;
@@ -4066,7 +4088,7 @@ mod tests {
         let reqs = drain(&mut req_rx);
         assert!(matches!(
             reqs.last(),
-            Some(Request::SendMessage { id: _, reply_to: Some(1), text, schedule_at: _ }) if text == "ma réponse"
+            Some(Request::SendMessage { id: _, reply_to: Some(1), text, schedule_at: _, .. }) if text == "ma réponse"
         ));
         let last = state.messages.last().unwrap();
         assert_eq!(last.reply_to, Some(1));
