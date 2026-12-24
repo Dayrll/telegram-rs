@@ -349,7 +349,12 @@ pub enum Request {
     GetStickerSets,
     /// Searches messages (`id: None` = global, `Some` = that chat). The
     /// network layer throttles re-runs so typing doesn't flood MTProto.
-    Search { id: Option<i64>, query: String },
+    /// `request_id` distinguishes successive queries with identical text.
+    Search {
+        id: Option<i64>,
+        query: String,
+        request_id: u64,
+    },
     /// Login step 1: request the SMS/call verification code for a phone.
     LoginPhone { phone: String },
     /// Login step 2: submit the received code.
@@ -486,11 +491,12 @@ pub enum UiMessage {
     StickerThumbReady { doc_id: i64, path: Option<String> },
     /// The installed sticker packs arrived (picker panel data).
     StickerSets(Vec<StickerSetBridge>),
-    /// Search results for `query`; `id` mirrors the `Request::Search` that
-    /// produced them (`None` = global results).
+    /// Search results for `query`; `id` and `request_id` mirror the
+    /// `Request::Search` that produced them (`id: None` = global results).
     SearchResults {
         id: Option<i64>,
         query: String,
+        request_id: u64,
         hits: Vec<SearchHit>,
     },
     /// Progress of an optimistic media upload (token = the request's token,
