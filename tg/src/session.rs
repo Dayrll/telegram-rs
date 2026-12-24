@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::secure_fs::{atomic_write, correct_private_file_permissions, ensure_private_dir};
 use crate::session_crypto::{SessionCipher, VERSIONED_MAGIC};
 
+// ponytail: one save lock is enough for a desktop client; shard by path if needed.
+static SESSION_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
 /// In-memory serializable session, driven by our own persistence.
 #[derive(Default)]
 pub struct FileSession {
@@ -159,7 +162,10 @@ fn save_with_cipher(
     path: &Path,
     cipher: &SessionCipher,
 ) -> io::Result<()> {
+    let _save_guard = SESSION_SAVE_LOCK.lock().unwrap();
     ensure_private_dir(session_parent(path))?;
+    // Serialize snapshot and replacement together so an older snapshot cannot
+    // finish after and overwrite a newer concurrent save.
     let plaintext = bincode::serialize(&snapshot(session)).map_err(io::Error::other)?;
     atomic_write(path, &cipher.seal(&plaintext)?)
 }
