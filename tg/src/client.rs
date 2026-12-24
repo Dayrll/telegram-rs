@@ -545,12 +545,12 @@ impl Telegram {
         let safe_name = raw_name.rsplit(['/', '\\']).next().unwrap_or("file");
         let cached = dir.join(format!("{msg_id}_{safe_name}"));
         if cached_media_file(&cached)?.is_some() {
-            return Ok(transcode_ogg_for_playback(&cached));
+            return Ok(transcode_ogg_for_playback(&cached).await);
         }
         if !download_to_file(&self.client, &doc, &cached).await? {
             return Ok(None);
         }
-        Ok(transcode_ogg_for_playback(&cached))
+        Ok(transcode_ogg_for_playback(&cached).await)
     }
 
     /// Downloads a message's sticker into `dir` (`{msg_id}.webp`), returning
@@ -1713,7 +1713,15 @@ pub fn media_kind_of_document(doc: &grammers_client::media::Document) -> Option<
 /// symphonia ship an Opus decoder, while ffmpeg handles them everywhere.
 /// Returns the WAV path on success, the original path otherwise (a missing
 /// system ffmpeg degrades to a logged playback failure, never an error).
-fn transcode_ogg_for_playback(cached: &std::path::Path) -> Option<std::path::PathBuf> {
+async fn transcode_ogg_for_playback(cached: &std::path::Path) -> Option<std::path::PathBuf> {
+    let cached = cached.to_path_buf();
+    let fallback = cached.clone();
+    tokio::task::spawn_blocking(move || transcode_ogg_for_playback_blocking(&cached))
+        .await
+        .unwrap_or(Some(fallback))
+}
+
+fn transcode_ogg_for_playback_blocking(cached: &std::path::Path) -> Option<std::path::PathBuf> {
     let is_ogg = read_magic_bytes(cached)
         .ok()
         .is_some_and(|bytes| bytes == b"OggS");
