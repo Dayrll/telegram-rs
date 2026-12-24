@@ -30,16 +30,17 @@ commit per logical change, conventional prefixes (`feat:` `fix:` `perf:`
 **Never compile or test Rust on the controller/device.** Use the `ts-compute`
 CLI from the attached build guide; it uploads the trusted workspace to a
 Tailscale worker and runs Cargo there. GitHub Actions is disabled
-repository-wide. After `ts-compute` syncs the workspace, run tests and lints on
-the trusted worker over its existing SSH access, never on the controller.
+repository-wide. Use `ts-compute test` for tests and the worker's existing SSH
+access for lints, never the controller.
 
 ```bash
 # Inspect eligible remote workers (no build).
 ts-compute workers --cores 2 --ram 2
 # Native Linux build using automatic worker selection (Mac cross-links with Zig).
 ts-compute build . --cores 2 --ram 2
-# Release build, also remote.
+# Release build and tests, also remote and under the same worker queue.
 ts-compute build . --release --cores 2 --ram 2
+ts-compute test . --cores 2 --ram 2
 ```
 
 If no worker qualifies, report the rejection; never fall back to local Cargo.
