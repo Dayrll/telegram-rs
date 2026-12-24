@@ -29,18 +29,17 @@ commit per logical change, conventional prefixes (`feat:` `fix:` `perf:`
 
 **Never compile or test Rust on the controller/device.** Use the `ts-compute`
 CLI from the attached build guide; it uploads the trusted workspace to a
-Tailscale worker and runs Cargo there. It does not support arbitrary remote
-commands or `cargo test`; tests and lints run in CI.
+Tailscale worker and runs Cargo there. GitHub Actions is disabled
+repository-wide. After `ts-compute` syncs the workspace, run tests and lints on
+the trusted worker over its existing SSH access, never on the controller.
 
 ```bash
 # Inspect eligible remote workers (no build).
 ts-compute workers --cores 2 --ram 2
-# Native Linux build on the fallback Linux worker.
-ts-compute --host server@100.126.93.29 build . --cores 2 --ram 2
-# Native build using automatic worker selection.
+# Native Linux build using automatic worker selection (Mac cross-links with Zig).
 ts-compute build . --cores 2 --ram 2
 # Release build, also remote.
-ts-compute --host server@100.126.93.29 build . --release --cores 2 --ram 2
+ts-compute build . --release --cores 2 --ram 2
 ```
 
 If no worker qualifies, report the rejection; never fall back to local Cargo.
@@ -51,9 +50,8 @@ target/debug/telegram-rs --demo
 target/debug/telegram-rs --demo --demo-big
 ```
 
-The repository's `cargo test --workspace`, `cargo clippy --workspace
---all-targets`, and release-build checks remain the CI gate, not commands to
-run on the controller.
+Run `cargo test --workspace`, `cargo clippy --workspace --all-targets`, and the
+release builds on the trusted worker, not on the controller.
 
 **Never measure UI speed in a debug build.** Release render is ~3 ms/frame at
 1250×1514; debug is ~25.6 ms/frame (~10 fps). Visual QA may run the remotely
