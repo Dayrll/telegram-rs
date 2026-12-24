@@ -351,10 +351,11 @@ mod tests {
         let dir = TestDir::new("corrupt");
         let path = dir.0.join("session");
         std::fs::write(&path, b"not a session").unwrap();
-        assert_eq!(
-            load_with_cipher(&path, &cipher()).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        let error = match load_with_cipher(&path, &cipher()) {
+            Err(error) => error,
+            Ok(_) => panic!("a corrupt session must not load"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
         std::fs::write(&path, cipher().seal(b"not bincode").unwrap()).unwrap();
         assert!(load_with_cipher(&path, &cipher()).is_err());
