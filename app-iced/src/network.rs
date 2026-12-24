@@ -3014,6 +3014,9 @@ async fn serve(
         {
             dispatch(update);
         }
+        while let Ok(update) = updates.try_recv() {
+            dispatch(update);
+        }
     }
 
     // No transfer, upload, periodic save or update may outlive local logout.
