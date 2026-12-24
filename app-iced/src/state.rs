@@ -387,7 +387,6 @@ pub struct State {
     /// Monotonic token source for optimistic media sends (ties upload
     /// progress events back to their row).
     next_media_token: u64,
-    next_random_id: i64,
 
     /// Shared tray flags (open/quit) polled by the shell.
     pub tray_actions: Arc<crate::tray::TrayActions>,
@@ -635,7 +634,6 @@ impl State {
             voice_sim_started: None,
             voice_paused_path: None,
             next_media_token: 1,
-            next_random_id: 1,
             tray_actions: Arc::new(crate::tray::TrayActions::default()),
             login_step: LoginStep::Phone,
             login_input: String::new(),
@@ -2686,8 +2684,13 @@ impl State {
             // Optimistic local send: the id and date are unknown (incoming
             // updates will provide them). Kept in the full history and in
             // the topic-filtered view alike.
-            let random_id = self.next_random_id;
-            self.next_random_id += 1;
+            let random_id = match tg::session::random_account_id() {
+                Ok(id) => id as i64,
+                Err(error) => {
+                    self.status = format!("Could not generate a send id: {error}");
+                    return;
+                }
+            };
             let row = MsgRow {
                 reply_to,
                 random_id: Some(random_id),
@@ -3570,6 +3573,7 @@ mod tests {
         // Optimistic local row was added.
         assert_eq!(state.messages.len(), 3);
         assert_eq!(state.messages.last().unwrap().id, 0);
+        let random_id = state.messages.last().unwrap().random_id;
 
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
@@ -3586,7 +3590,7 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
-            random_id: None,
+            random_id,
             upload_token: None,
             sticker: None,
         });
@@ -3890,7 +3894,7 @@ mod tests {
             sender_id: None,
             reactions: vec![],
             random_id: None,
-            upload_token: None,
+            upload_token: Some(token),
             sticker: None,
         });
         assert_eq!(state.messages.len(), 3, "echo merges, no duplicate");
@@ -5555,6 +5559,20 @@ mod tests {
     }
 
     #[test]
+    fn send_ids_are_cryptographically_random_and_nonzero() {
+        let (mut state, _) = demo_state();
+        state.composer = "first".into();
+        state.submit();
+        let first = state.messages.last().unwrap().random_id.unwrap();
+        state.composer = "second".into();
+        state.submit();
+        let second = state.messages.last().unwrap().random_id.unwrap();
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert_ne!(first, second);
+    }
+
+    #[test]
     fn topic_composer_routes_plain_posts_into_the_thread() {
         let (mut state, mut req_rx) = forum_state();
         state.topic_select(Some(20));
@@ -5578,6 +5596,7 @@ mod tests {
             .iter()
             .any(|m| m.id == 0 && m.text == "hello thread"));
         assert!(state.topic_all_messages.iter().any(|m| m.id == 0));
+        let random_id = state.messages.last().unwrap().random_id;
 
         // The server echo merges the optimistic row in BOTH stores and
         // anchors it to the thread (reply header = topic root).
@@ -5597,7 +5616,7 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
-            random_id: Some(1),
+            random_id,
             upload_token: None,
         });
         assert!(state.messages.iter().all(|m| m.id != 0), "row deduped");
