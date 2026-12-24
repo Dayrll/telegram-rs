@@ -1490,7 +1490,10 @@ async fn serve_demo(
                 }
                 Request::DeleteMessage { id: _, msg_id } => {
                     edits.remove(&msg_id);
-                    let _ = ui_tx.send(UiMessage::MessageDeleted { ids: vec![msg_id] });
+                    let _ = ui_tx.send(UiMessage::MessageDeleted {
+                        chat_id: id,
+                        ids: vec![msg_id],
+                    });
                 }
                 Request::PinMessage { id, msg_id, pin } => {
                     let _ = ui_tx.send(UiMessage::PinnedMessage {
@@ -1549,7 +1552,10 @@ async fn serve_demo(
                     // then serve the current member list.
                     let _ = ui_tx.send(UiMessage::MemberSelfId { id: DEMO_SELF_ID });
                     let rows = parts.borrow().get(&id).cloned().unwrap_or_default();
-                    let _ = ui_tx.send(UiMessage::Participants(rows));
+                    let _ = ui_tx.send(UiMessage::Participants {
+                        chat_id: id,
+                        rows,
+                    });
                 }
                 Request::AdminPromote { id, user_id } | Request::AdminDemote { id, user_id } => {
                     let promote = matches!(req, Request::AdminPromote { .. });
@@ -1703,9 +1709,12 @@ async fn serve_demo(
                         }],
                     });
                 }
-                Request::KickParticipant { user_id, .. } => {
+                Request::KickParticipant { id, user_id } => {
                     // The server would confirm through an update; echo it.
-                    let _ = ui_tx.send(UiMessage::ParticipantKicked { user_id });
+                    let _ = ui_tx.send(UiMessage::ParticipantKicked {
+                        chat_id: id,
+                        user_id,
+                    });
                 }
                 Request::Typing { .. } => {}
                 Request::GetStickerSets => {
@@ -2851,7 +2860,7 @@ async fn serve(
                     }
                 }
             }
-            handle_update(ui_tx, update, peers);
+            handle_update(ui_tx, update, peers, open_id);
         };
         if let Ok(Ok(update)) =
             tokio::time::timeout(std::time::Duration::from_millis(200), updates.next()).await
@@ -2881,6 +2890,7 @@ fn handle_update(
     ui_tx: &mpsc::UnboundedSender<UiMessage>,
     update: Update,
     peers: &HashMap<i64, (String, PeerRef)>,
+    open_id: Option<i64>,
 ) {
     match update {
         Update::NewMessage(msg) => {
@@ -2968,9 +2978,19 @@ fn handle_update(
             }
         }
         Update::MessageDeleted(m) => {
-            let _ = ui_tx.send(UiMessage::MessageDeleted {
-                ids: m.messages().to_vec(),
-            });
+            // Non-channel deletion updates carry no peer, and the UI only
+            // tracks message ids for the open chat. Channel updates are
+            // self-scoping and must not depend on which chat is open.
+            let chat_id = m
+                .channel_id()
+                .and_then(|id| grammers_session::types::PeerId::channel(id).bot_api_dialog_id())
+                .or(open_id);
+            if let Some(chat_id) = chat_id {
+                let _ = ui_tx.send(UiMessage::MessageDeleted {
+                    chat_id,
+                    ids: m.messages().to_vec(),
+                });
+            }
         }
         Update::Raw(raw) => match &*raw {
             grammers_client::tl::enums::Update::ReadHistoryInbox(u) => {
@@ -3891,9 +3911,10 @@ async fn handle_request(
                             let _ = ui_tx.send(UiMessage::MemberSelfId { id: sid });
                         }
                     }
-                    let _ = ui_tx.send(UiMessage::Participants(
-                        rows.into_iter().map(participant_to_bridge).collect(),
-                    ));
+                    let _ = ui_tx.send(UiMessage::Participants {
+                        chat_id: id,
+                        rows: rows.into_iter().map(participant_to_bridge).collect(),
+                    });
                 }
                 Err(e) => {
                     let _ = ui_tx.send(UiMessage::Error(format!("Could not load members: {e}")));
@@ -3906,7 +3927,10 @@ async fn handle_request(
         Request::KickParticipant { id, user_id } => match peers.get(&id) {
             Some((_, peer_ref)) => match tg.kick_participant(peer_ref, user_id).await {
                 Ok(()) => {
-                    let _ = ui_tx.send(UiMessage::ParticipantKicked { user_id });
+                    let _ = ui_tx.send(UiMessage::ParticipantKicked {
+                        chat_id: id,
+                        user_id,
+                    });
                 }
                 Err(e) => {
                     let _ = ui_tx.send(UiMessage::Error(format!("Kick failed: {e}")));
