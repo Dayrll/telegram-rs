@@ -37,11 +37,20 @@ impl SessionCipher {
             })?,
             Err(keyring::Error::NoEntry) => {
                 let mut key = <[u8; KEY_LEN]>::try_generate().map_err(io::Error::other)?;
-                if let Err(error) = entry.set_secret(&key) {
-                    key.zeroize();
-                    return Err(io::Error::other(error));
+                match entry.set_secret(&key) {
+                    Ok(()) => key,
+                    Err(set_error) => {
+                        key.zeroize();
+                        // Another process may have initialized the entry first. Use
+                        // its key so both processes can decrypt the same sessions.
+                        match entry.get_secret() {
+                            Ok(secret) => secret.try_into().map_err(|_| {
+                                invalid_data("stored Telegram session key has an invalid length")
+                            })?,
+                            Err(_) => return Err(io::Error::other(set_error)),
+                        }
+                    }
                 }
-                key
             }
             Err(error) => return Err(io::Error::other(error)),
         };
