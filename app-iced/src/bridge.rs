@@ -510,8 +510,8 @@ pub enum UiMessage {
     Participants(Vec<ParticipantRow>),
     /// A member was removed from the open chat server-side.
     ParticipantKicked { user_id: i64 },
-    /// Some messages were deleted live (in the open chat).
-    MessageDeleted { ids: Vec<i32> },
+    /// Some messages were deleted live in `chat_id`.
+    MessageDeleted { chat_id: i64, ids: Vec<i32> },
     /// The open chat's pinned message changed (`None` = no pin left).
     PinnedMessage { chat_id: i64, msg_id: Option<i32> },
     /// A group/channel was just created (id = the new chat); the refreshed

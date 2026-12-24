@@ -1090,7 +1090,10 @@ impl State {
                     self.refresh_dialog_short(chat_id);
                 }
             }
-            UiMessage::MessageDeleted { ids } => {
+            UiMessage::MessageDeleted { chat_id, ids } => {
+                if self.open_chat != Some(chat_id) {
+                    return;
+                }
                 self.messages.retain(|m| !ids.contains(&m.id));
                 self.topic_all_messages.retain(|m| !ids.contains(&m.id));
                 if self.editing.is_some_and(|e| ids.contains(&e)) {
