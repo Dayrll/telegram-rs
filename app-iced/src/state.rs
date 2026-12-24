@@ -967,15 +967,16 @@ impl State {
                 }
             }
             UiMessage::TopicMessages { id, root, rows } => {
-                // Cache the on-demand thread fetch (messages.getReplies); the
-                // view is restored right away if that topic is selected.
+                // Cache the on-demand thread and retain the same rows in the
+                // full history, so switching between views never loses them.
                 if self.open_chat == Some(id) {
+                    for row in &rows {
+                        Self::merge_new_message(&mut self.topic_all_messages, row.clone());
+                    }
                     self.topic_messages.insert(root, rows);
                     if self.topic_selected == Some(root) {
-                        self.messages =
-                            self.topic_messages.get(&root).cloned().unwrap_or_default();
+                        self.apply_topic_filter();
                         self.loading = false;
-                        self.invalidate_layout();
                     }
                 }
             }
@@ -1027,6 +1028,13 @@ impl State {
                     };
                     Self::merge_new_message(&mut self.topic_all_messages, row);
                     let stored = self.topic_all_messages.iter().find(|m| m.id == id).cloned();
+                    if let Some(stored) = &stored {
+                        for (root, thread) in &mut self.topic_messages {
+                            if Self::topic_in_thread(stored, *root) {
+                                Self::merge_new_message(thread, stored.clone());
+                            }
+                        }
+                    }
                     let in_view = self.topic_selected.is_none_or(|root| {
                         stored
                             .as_ref()
@@ -1093,22 +1101,13 @@ impl State {
                 date,
             } => {
                 if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
+                    self.mutate_message_stores(|m| {
                         if m.id == id {
                             m.text = text.clone();
                             m.code = code.clone();
                             m.date = date;
-                            break;
                         }
-                    }
-                    for m in &mut self.topic_all_messages {
-                        if m.id == id {
-                            m.text = text;
-                            m.code = code;
-                            m.date = date;
-                            break;
-                        }
-                    }
+                    });
                     self.invalidate_layout();
                 } else if let Some(row) = self.dialogs.iter_mut().find(|r| r.id == chat_id) {
                     row.subtitle = text;
@@ -1119,8 +1118,7 @@ impl State {
                 if self.open_chat != Some(chat_id) {
                     return;
                 }
-                self.messages.retain(|m| !ids.contains(&m.id));
-                self.topic_all_messages.retain(|m| !ids.contains(&m.id));
+                self.retain_message_stores(&ids);
                 if self.editing.is_some_and(|e| ids.contains(&e)) {
                     self.editing = None;
                 }
@@ -1133,13 +1131,8 @@ impl State {
             UiMessage::PinnedMessage { chat_id, msg_id } => {
                 if self.open_chat == Some(chat_id) {
                     self.pinned_id = msg_id;
-                    // Sync the per-row flags with the authoritative pin state.
-                    for m in &mut self.messages {
-                        let is_pin = msg_id == Some(m.id);
-                        if m.pinned != is_pin {
-                            m.pinned = is_pin;
-                        }
-                    }
+                    // Sync every cached copy with the authoritative pin state.
+                    self.mutate_message_stores(|m| m.pinned = msg_id == Some(m.id));
                     self.invalidate_layout();
                 }
             }
@@ -1188,12 +1181,11 @@ impl State {
                 path,
             } => {
                 if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
+                    self.mutate_message_stores(|m| {
                         if m.id == msg_id {
-                            m.photo_path = path;
-                            break;
+                            m.photo_path = path.clone();
                         }
-                    }
+                    });
                     self.invalidate_layout();
                 }
             }
@@ -1204,12 +1196,11 @@ impl State {
             } => {
                 if self.open_chat == Some(chat_id) {
                     let downloaded = path.clone();
-                    for m in &mut self.messages {
+                    self.mutate_message_stores(|m| {
                         if m.id == msg_id {
                             m.doc_path = downloaded.clone();
-                            break;
                         }
-                    }
+                    });
                     if let Some(p) = path {
                         self.doc_downloaded(chat_id, msg_id, &p);
                     }
@@ -1222,12 +1213,11 @@ impl State {
                 path,
             } => {
                 if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
+                    self.mutate_message_stores(|m| {
                         if m.id == msg_id {
-                            m.sticker_path = path;
-                            break;
+                            m.sticker_path = path.clone();
                         }
-                    }
+                    });
                     self.invalidate_layout();
                 }
             }
@@ -1251,12 +1241,11 @@ impl State {
                 if self.open_chat != Some(chat_id) {
                     return;
                 }
-                for m in &mut self.messages {
+                self.mutate_message_stores(|m| {
                     if m.upload_token == Some(token) {
                         m.uploading = Some(progress.clamp(0.0, 1.0));
-                        break;
                     }
-                }
+                });
             }
             UiMessage::UploadDone { chat_id, token } => {
                 if self.open_chat != Some(chat_id) {
@@ -1264,12 +1253,11 @@ impl State {
                 }
                 // Upload finished: hold at 100% until the server echo
                 // replaces the row (dedup clears `uploading`).
-                for m in &mut self.messages {
+                self.mutate_message_stores(|m| {
                     if m.upload_token == Some(token) && m.uploading.is_some() {
                         m.uploading = Some(1.0);
-                        break;
                     }
-                }
+                });
             }
             UiMessage::UploadFailed { chat_id, token } => {
                 if self.open_chat != Some(chat_id) {
@@ -1277,6 +1265,9 @@ impl State {
                 }
                 self.messages.retain(|m| m.upload_token != Some(token));
                 self.topic_all_messages.retain(|m| m.upload_token != Some(token));
+                for thread in self.topic_messages.values_mut() {
+                    thread.retain(|m| m.upload_token != Some(token));
+                }
                 self.invalidate_layout();
             }
             UiMessage::SearchResults { id, query, hits } => {
@@ -1299,11 +1290,11 @@ impl State {
             }
             UiMessage::OutboxRead { chat_id, max_id } => {
                 if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
+                    self.mutate_message_stores(|m| {
                         if m.out && m.id <= max_id {
                             m.read = true;
                         }
-                    }
+                    });
                 }
             }
             UiMessage::UnreadCount { chat_id, count } => {
@@ -1857,7 +1848,7 @@ impl State {
             id: self.open_chat.unwrap_or(0),
             msg_id: m.id,
         });
-        self.messages.retain(|x| x.id != m.id);
+        self.retain_message_stores(&[m.id]);
         if self.editing == Some(m.id) {
             self.editing = None;
         }
@@ -1883,14 +1874,14 @@ impl State {
         });
         // Optimistic: the authoritative `PinnedMessage` echo confirms.
         self.pinned_id = pin.then_some(m.id);
-        for x in &mut self.messages {
+        self.mutate_message_stores(|x| {
             if x.id == m.id {
                 x.pinned = pin;
             } else if pin {
                 // Only one banner at a time (Telegram's latest-pin behaviour).
                 x.pinned = false;
             }
-        }
+        });
         self.invalidate_layout();
     }
 
@@ -1934,23 +1925,20 @@ impl State {
             count: 1,
             chosen: true,
         };
-        // Remove the chip if we had already reacted with this emoji.
-        if let Some(m) = self.messages.get_mut(row) {
-            let already = m.reactions.iter().any(|c| c.emoji == emoji && c.chosen);
+        let already = self.messages[row]
+            .reactions
+            .iter()
+            .any(|c| c.emoji == emoji && c.chosen);
+        self.mutate_message_stores(|m| {
+            if m.id != msg_id {
+                return;
+            }
             if already {
                 m.reactions.retain(|c| c.emoji != emoji);
             } else {
-                merge_reactions(&mut m.reactions, &[chip.clone()]);
+                merge_reactions(&mut m.reactions, std::slice::from_ref(&chip));
             }
-        }
-        if let Some(m) = self.topic_all_messages.iter_mut().find(|m| m.id == msg_id) {
-            let already = m.reactions.iter().any(|c| c.emoji == emoji && c.chosen);
-            if already {
-                m.reactions.retain(|c| c.emoji != emoji);
-            } else {
-                merge_reactions(&mut m.reactions, &[chip.clone()]);
-            }
-        }
+        });
 
         let _ = self.req_tx.send(Request::SendReaction {
             id: self.open_chat.unwrap_or(0),
@@ -2324,6 +2312,43 @@ impl State {
                 .filter(|m| Self::topic_in_thread(m, root))
                 .cloned()
                 .collect(),
+        }
+    }
+
+    /// Applies an in-place update to the visible history, the full history,
+    /// and every on-demand topic cache holding a clone of the same message.
+    fn mutate_message_stores(&mut self, mut update: impl FnMut(&mut MsgRow)) {
+        self.messages
+            .iter_mut()
+            .chain(self.topic_all_messages.iter_mut())
+            .for_each(&mut update);
+        for thread in self.topic_messages.values_mut() {
+            thread.iter_mut().for_each(&mut update);
+        }
+    }
+
+    fn retain_message_stores(&mut self, ids: &[i32]) {
+        self.messages.retain(|m| !ids.contains(&m.id));
+        self.topic_all_messages.retain(|m| !ids.contains(&m.id));
+        for thread in self.topic_messages.values_mut() {
+            thread.retain(|m| !ids.contains(&m.id));
+        }
+    }
+
+    fn insert_local_message(&mut self, row: MsgRow) {
+        Self::merge_new_message(&mut self.topic_all_messages, row.clone());
+        if let Some(root) = self.topic_selected {
+            if Self::topic_in_thread(&row, root) {
+                if let Some(thread) = self.topic_messages.get_mut(&root) {
+                    Self::merge_new_message(thread, row.clone());
+                }
+            }
+        }
+        if self
+            .topic_selected
+            .is_none_or(|root| Self::topic_in_thread(&row, root))
+        {
+            Self::merge_new_message(&mut self.messages, row);
         }
     }
 
@@ -2722,7 +2747,9 @@ impl State {
             return;
         };
         // Optimistic local row (id = 0, merged by the echo).
-        self.messages.push(MsgRow {
+        self.insert_local_message(MsgRow {
+            reply_to: self.topic_selected,
+            reply_to_top: self.topic_selected,
             sticker: Some(StickerMeta { alt }),
             ..MsgRow::text(0, String::new(), 0, true)
         });
@@ -2748,18 +2775,12 @@ impl State {
                 msg_id,
                 text: text.clone(),
             });
-            for m in &mut self.messages {
+            self.mutate_message_stores(|m| {
                 if m.id == msg_id {
                     m.text = text.clone();
                     m.code.clear();
                 }
-            }
-            for m in &mut self.topic_all_messages {
-                if m.id == msg_id {
-                    m.text = text.clone();
-                    m.code.clear();
-                }
-            }
+            });
             self.composer = self.edit_draft.take().unwrap_or_default();
             self.scroll_to_bottom = true;
             self.invalidate_layout();
@@ -2777,12 +2798,12 @@ impl State {
                 }
             };
             let row = MsgRow {
-                reply_to,
+                reply_to: reply_to.or(self.topic_selected),
+                reply_to_top: self.topic_selected,
                 random_id: Some(random_id),
                 ..MsgRow::text(0, text.clone(), 0, true)
             };
-            self.topic_all_messages.push(row.clone());
-            self.messages.push(row);
+            self.insert_local_message(row);
             match self.topic_selected {
                 // Plain post into the selected topic thread. Replies to a
                 // specific message keep the plain path: the server lands a
@@ -2879,7 +2900,8 @@ impl State {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.messages.push(MsgRow {
+        self.insert_local_message(MsgRow {
+            reply_to_top: self.topic_selected,
             doc: (!is_photo).then_some(crate::bridge::DocMeta {
                 name: name.clone(),
                 size: 0,
@@ -5775,9 +5797,10 @@ mod tests {
         assert_eq!(state.topic_messages.len(), 1);
 
         // Back to "All messages", then to the topic again: served from the
-        // cache, no second round-trip.
+        // cache, no second round-trip. The on-demand rows also joined the
+        // full history instead of disappearing outside their thread view.
         state.topic_select(None);
-        assert_eq!(state.messages.len(), 3);
+        assert_eq!(state.messages.len(), 5);
         state.topic_select(Some(40));
         assert_eq!(
             state.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
@@ -5789,6 +5812,36 @@ mod tests {
                 .all(|r| !matches!(r, Request::GetTopicMessages { .. })),
             "cached topic must not be fetched again"
         );
+    }
+
+    #[test]
+    fn topic_updates_reach_every_cached_copy() {
+        let (mut state, _) = forum_state();
+        state.topic_messages.insert(20, State::topic_view(&state.topic_all_messages, Some(20)));
+        state.on_message(UiMessage::MessageEdited {
+            chat_id: 1002,
+            id: 21,
+            text: "edited".into(),
+            code: vec![],
+            date: 111,
+        });
+        state.on_message(UiMessage::PhotoReady {
+            chat_id: 1002,
+            msg_id: 21,
+            path: Some("/tmp/photo.jpg".into()),
+        });
+        for rows in [&state.messages, &state.topic_all_messages, &state.topic_messages[&20]] {
+            let row = rows.iter().find(|m| m.id == 21).unwrap();
+            assert_eq!(row.text, "edited");
+            assert_eq!(row.photo_path.as_deref(), Some("/tmp/photo.jpg"));
+        }
+        state.on_message(UiMessage::MessageDeleted {
+            chat_id: 1002,
+            ids: vec![21],
+        });
+        assert!(state.messages.iter().all(|m| m.id != 21));
+        assert!(state.topic_all_messages.iter().all(|m| m.id != 21));
+        assert!(state.topic_messages[&20].iter().all(|m| m.id != 21));
     }
 
     #[test]
