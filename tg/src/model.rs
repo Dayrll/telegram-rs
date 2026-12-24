@@ -1,6 +1,7 @@
 //! Data model for the UI: chat, message, media, etc.
 
 use grammers_session::types::{PeerId, PeerRef};
+use crate::custom_emoji::CustomEmojiEntity;
 
 /// Summary of a chat shown in the list.
 #[derive(Debug, Clone)]
@@ -133,6 +134,8 @@ pub struct MessageInfo {
     pub text: String,
     /// `code`/`pre` formatting spans (byte offsets into `text`), if any.
     pub code: Vec<CodeEntity>,
+    /// Premium custom emoji documents and their UTF-8 spans in `text`.
+    pub custom_emoji: Vec<CustomEmojiEntity>,
     /// Unix timestamp of the message.
     pub date: i32,
     /// True if the message was sent by us.
