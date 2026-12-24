@@ -9,6 +9,7 @@
 
 mod animated;
 pub mod audio;
+mod custom_emoji;
 pub mod bridge;
 pub mod emoji;
 pub mod icons;
@@ -327,7 +328,15 @@ fn code_font() -> iced::Font {
 /// inline `code` spans inside the surrounding text are styled monospaced.
 /// `WordOrGlyph` wrapping: a word longer than the bubble (a long URL) breaks
 /// at glyph level instead of overflowing.
-fn message_body<'a>(t: &'a str, code: &'a [CodeSpan]) -> Element<'a> {
+fn message_body<'a>(
+    t: &'a str,
+    code: &'a [CodeSpan],
+    custom: &'a [tg::custom_emoji::CustomEmojiEntity],
+    state: &'a State,
+) -> Element<'a> {
+    if !custom.is_empty() {
+        return custom_emoji::render(t, custom, |id| state.custom_emoji_path(id));
+    }
     let parts = message_body_parts(t, code);
     match parts.as_slice() {
         [] => inline_body(t, local_code(code, &(0..t.len()))),
@@ -664,6 +673,8 @@ pub enum Message {
     PerfTick,
     /// Continuous-redraw tick (see `--continuous`): only asks for a redraw.
     PerfTickC,
+    /// Advances visible animated stickers and custom emoji.
+    AnimationTick,
     /// Polls tray actions even while no window or network events are arriving.
     TrayTick,
     // -----------------------------------------------------------------
@@ -1055,7 +1066,10 @@ fn update_account(state: &mut State, msg: Message) -> Task<Message> {
         Message::TopicCreateTitle(t) => state.topic_title = t,
         Message::TopicCreateSubmit => state.topic_submit_create(),
         Message::TopicCreateCancel => state.topic_cancel_create(),
-        Message::SwitchAccount(_) | Message::AddAccount | Message::TrayTick => {}
+        Message::SwitchAccount(_)
+        | Message::AddAccount
+        | Message::TrayTick
+        | Message::AnimationTick => {}
     }
     // A downloaded document was clicked: hand it to the system opener.
     if let Some(path) = state.open_file.take() {
@@ -3978,10 +3992,7 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
                     if m.text.is_empty() {
                         horizontal_spacer()
                     } else {
-                        text(&m.text)
-                            .size(theme::font::MESSAGE)
-                            .color(rgb(theme::TEXT_PRIMARY()))
-                            .into()
+                        message_body(&m.text, &m.code, &m.custom_emoji, state)
                     },
                 ]
                 .spacing(6)
@@ -4007,7 +4018,7 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
                 if m.text.is_empty() {
                     horizontal_spacer()
                 } else {
-                    message_body(&m.text, &m.code)
+                    message_body(&m.text, &m.code, &m.custom_emoji, state)
                 },
             ]
             .spacing(6)
@@ -4029,7 +4040,7 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
                 if m.text.is_empty() {
                     horizontal_spacer()
                 } else {
-                    message_body(&m.text, &m.code)
+                    message_body(&m.text, &m.code, &m.custom_emoji, state)
                 },
             ]
             .spacing(6)
@@ -4038,7 +4049,7 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
             placeholder_strip("Loading image…")
         }
     } else {
-        message_body(&m.text, &m.code)
+        message_body(&m.text, &m.code, &m.custom_emoji, state)
     };
 
     // Stack the sender name (group chats) and quote above the media/text body.

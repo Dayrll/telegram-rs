@@ -4,6 +4,7 @@ pub mod admin;
 pub mod auth;
 pub mod block;
 pub mod client;
+pub mod custom_emoji;
 pub mod error;
 pub mod forum;
 pub mod model;

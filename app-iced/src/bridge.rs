@@ -79,6 +79,8 @@ pub struct MsgRow {
     pub text: String,
     /// `code`/`pre` formatting spans (byte offsets into `text`), if any.
     pub code: Vec<CodeSpan>,
+    /// Premium custom emoji documents and their UTF-8 spans in `text`.
+    pub custom_emoji: Vec<tg::custom_emoji::CustomEmojiEntity>,
     /// Unix timestamp of the message.
     pub date: i32,
     /// True if the message was sent by us.
@@ -132,6 +134,7 @@ impl MsgRow {
             id,
             text: text.into(),
             code: vec![],
+            custom_emoji: vec![],
             date,
             out,
             photo: None,
@@ -440,6 +443,7 @@ pub enum UiMessage {
         upload_token: Option<u64>,
         text: String,
         code: Vec<CodeSpan>,
+        custom_emoji: Vec<tg::custom_emoji::CustomEmojiEntity>,
         date: i32,
         out: bool,
         photo: Option<(u32, u32)>,
@@ -466,6 +470,7 @@ pub enum UiMessage {
         id: i32,
         text: String,
         code: Vec<CodeSpan>,
+        custom_emoji: Vec<tg::custom_emoji::CustomEmojiEntity>,
         date: i32,
     },
     /// A photo thumbnail was downloaded (path = on-disk location).
@@ -489,6 +494,11 @@ pub enum UiMessage {
     },
     /// A picker thumbnail was downloaded (`doc_id` keys it; path = location).
     StickerThumbReady { doc_id: i64, path: Option<String> },
+    /// A custom emoji document was downloaded into this account's cache.
+    CustomEmojiReady {
+        document_id: i64,
+        path: std::path::PathBuf,
+    },
     /// The installed sticker packs arrived (picker panel data).
     StickerSets(Vec<StickerSetBridge>),
     /// Search results for `query`; `id` and `request_id` mirror the

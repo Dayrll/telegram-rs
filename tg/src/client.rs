@@ -559,9 +559,8 @@ impl Telegram {
         Ok(transcode_ogg_for_playback(&cached).await)
     }
 
-    /// Downloads a message's sticker into `dir` (`{msg_id}.webp`), returning
-    /// the saved path, or `None` if the message carries no sticker. Cached on
-    /// disk by message id like photos/documents.
+    /// Downloads a message's sticker into `dir`, preserving its WebP, TGS or
+    /// WebM format. Cached on disk by message id like photos/documents.
     pub async fn download_sticker(
         &self,
         peer_ref: &grammers_session::types::PeerRef,
@@ -569,9 +568,11 @@ impl Telegram {
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
         ensure_private_dir(dir)?;
-        let cached = dir.join(format!("{msg_id}.webp"));
-        if let Some(cached) = cached_media_file(&cached)? {
-            return Ok(Some(cached));
+        for extension in ["webp", "tgs", "webm"] {
+            let cached = dir.join(format!("{msg_id}.{extension}"));
+            if let Some(cached) = cached_media_file(&cached)? {
+                return Ok(Some(cached));
+            }
         }
         let msgs = self
             .client
@@ -595,6 +596,16 @@ impl Telegram {
         ) {
             return Ok(None);
         }
+        let mime_type = match doc.raw.document.as_ref() {
+            Some(tl::enums::Document::Document(raw)) => raw.mime_type.as_str(),
+            _ => "",
+        };
+        let extension = match mime_type {
+            "application/x-tgsticker" | "application/x-tgstickers" => "tgs",
+            "video/webm" => "webm",
+            _ => "webp",
+        };
+        let cached = dir.join(format!("{msg_id}.{extension}"));
         Ok(download_to_file(&self.client, doc, &cached)
             .await?
             .then_some(cached))
@@ -1631,6 +1642,10 @@ fn message_info(msg: &grammers_client::message::Message) -> MessageInfo {
         id: msg.id(),
         text: msg.text().to_string(),
         code: code_entities_of(msg),
+        custom_emoji: msg
+            .fmt_entities()
+            .map(|entities| crate::custom_emoji::extract_custom_emoji(msg.text(), entities))
+            .unwrap_or_default(),
         date: msg.date().as_second() as i32,
         out: msg.outgoing(),
         media: media_kind(msg.media().as_ref()),

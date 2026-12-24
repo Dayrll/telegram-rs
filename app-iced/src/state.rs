@@ -518,6 +518,9 @@ pub struct State {
     pub sticker_sets: Vec<StickerSetBridge>,
     /// Downloaded picker thumbnails keyed by document id.
     pub sticker_thumbs: HashMap<i64, String>,
+    /// Downloaded custom emoji documents keyed by document id. This cache is
+    /// per-account because each `State` belongs to one network runtime.
+    custom_emoji_paths: HashMap<i64, std::path::PathBuf>,
 
     // -----------------------------------------------------------------
     // Settings panel (global overlay, NOT reset when switching chats)
@@ -688,6 +691,7 @@ impl State {
             sticker_picker_open: false,
             sticker_sets: Vec::new(),
             sticker_thumbs: HashMap::new(),
+            custom_emoji_paths: HashMap::new(),
             settings_open: false,
             settings_tab: SettingsTab::Profile,
             privacy: HashMap::new(),
@@ -717,6 +721,11 @@ impl State {
             perf_wall0: std::time::Instant::now(),
             perf_sim_phase: 0.0,
         }
+    }
+
+    /// Returns a downloaded custom emoji from this account's cache.
+    pub fn custom_emoji_path(&self, document_id: i64) -> Option<std::path::PathBuf> {
+        self.custom_emoji_paths.get(&document_id).cloned()
     }
 
     /// Sets the "open first chat once the list is loaded" convenience flag.
@@ -1014,6 +1023,7 @@ impl State {
                 id,
                 text,
                 code,
+                custom_emoji,
                 date,
                 out,
                 photo,
@@ -1042,6 +1052,7 @@ impl State {
                         upload_token,
                         text,
                         code,
+                        custom_emoji,
                         date,
                         out,
                         photo,
@@ -1127,6 +1138,7 @@ impl State {
                 id,
                 text,
                 code,
+                custom_emoji,
                 date,
             } => {
                 if self.open_chat == Some(chat_id) {
@@ -1134,6 +1146,7 @@ impl State {
                         if m.id == id {
                             m.text = text.clone();
                             m.code = code.clone();
+                            m.custom_emoji = custom_emoji.clone();
                             m.date = date;
                         }
                     });
@@ -1254,6 +1267,10 @@ impl State {
                 if let Some(p) = path {
                     self.sticker_thumbs.insert(doc_id, p);
                 }
+            }
+            UiMessage::CustomEmojiReady { document_id, path } => {
+                self.custom_emoji_paths.insert(document_id, path);
+                self.invalidate_layout();
             }
             UiMessage::StickerSets(sets) => {
                 // Only refresh when the picker still wants them (stale
@@ -1485,6 +1502,8 @@ impl State {
             UiMessage::CacheCleared { bytes } => {
                 self.cache_bytes = Some(bytes);
                 self.confirm_clear_cache = false;
+                self.custom_emoji_paths.clear();
+                self.invalidate_layout();
             }
             UiMessage::LoggedOut { server_error } => {
                 self.reset_to_login();
@@ -2452,6 +2471,7 @@ impl State {
         if row.id != 0 {
             if let Some(m) = rows.iter_mut().find(|m| m.id == row.id) {
                 m.text = row.text;
+                m.custom_emoji = row.custom_emoji;
                 m.out = row.out;
                 m.photo = row.photo;
                 m.doc = row.doc;
@@ -2884,6 +2904,7 @@ impl State {
                 if m.id == msg_id {
                     m.text = text.clone();
                     m.code.clear();
+                    m.custom_emoji.clear();
                 }
             });
             self.composer = self.edit_draft.take().unwrap_or_default();
@@ -3677,6 +3698,7 @@ mod tests {
             id: 3,
             text: "hey".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 300,
             out: false,
             photo: None,
@@ -3705,6 +3727,7 @@ mod tests {
             id: 13,
             text: "hi".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 0,
             out: false,
             photo: None,
@@ -3745,6 +3768,7 @@ mod tests {
             id: 9,
             text: "ping".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 0,
             out: false,
             photo: None,
@@ -3824,6 +3848,7 @@ mod tests {
             id: 9,
             text: "ping".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 400,
             out: false,
             photo: None,
@@ -3857,12 +3882,17 @@ mod tests {
         assert_eq!(state.messages.len(), 3);
         assert_eq!(state.messages.last().unwrap().id, 0);
         let random_id = state.messages.last().unwrap().random_id;
+        let custom = tg::custom_emoji::CustomEmojiEntity {
+            range: 0..5,
+            document_id: 99,
+        };
 
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
             id: 777,
             text: "hello".into(),
             code: vec![],
+            custom_emoji: vec![custom.clone()],
             date: 300,
             out: true,
             photo: None,
@@ -3877,9 +3907,19 @@ mod tests {
             upload_token: None,
             sticker: None,
         });
-        // The update merged with the optimistic row: no duplicate.
+        // The update merged with the optimistic row: no duplicate, and the
+        // server-provided custom emoji span survives random-id correlation.
         assert_eq!(state.messages.len(), 3);
         assert_eq!(state.messages.last().unwrap().id, 777);
+        assert_eq!(state.messages.last().unwrap().custom_emoji, vec![custom]);
+        state.on_message(UiMessage::CustomEmojiReady {
+            document_id: 99,
+            path: "/tmp/custom.tgs".into(),
+        });
+        assert_eq!(
+            state.custom_emoji_path(99).as_deref(),
+            Some(std::path::Path::new("/tmp/custom.tgs"))
+        );
     }
 
     #[test]
@@ -3966,6 +4006,7 @@ mod tests {
             id: 9,
             text: "older".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 300,
             out: false,
             photo: None,
@@ -4004,6 +4045,7 @@ mod tests {
             id: 9,
             text: "ping".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 400,
             out: false,
             photo: None,
@@ -4262,6 +4304,7 @@ mod tests {
             id: 777,
             text: String::new(),
             code: vec![],
+            custom_emoji: vec![],
             date: 500,
             out: true,
             photo: Some((640, 480)),
@@ -5628,6 +5671,7 @@ mod tests {
             id: 777,
             text: String::new(),
             code: vec![],
+            custom_emoji: vec![],
             date: 500,
             out: true,
             photo: None,
@@ -5683,6 +5727,7 @@ mod tests {
             id: 900,
             text: String::new(),
             code: vec![],
+            custom_emoji: vec![],
             date: 600,
             out: false,
             photo: None,
@@ -6135,6 +6180,7 @@ mod tests {
             id: 21,
             text: "edited".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 111,
         });
         state.on_message(UiMessage::PhotoReady {
@@ -6241,6 +6287,7 @@ mod tests {
             id: 70,
             text: "hello thread".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 130,
             out: true,
             photo: None,
@@ -6310,6 +6357,7 @@ mod tests {
             id: 80,
             text: "general arrival".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 140,
             out: false,
             photo: None,

@@ -1278,6 +1278,7 @@ async fn serve_demo(
                         upload_token: None,
                         text,
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                         out: true,
                         photo: None,
@@ -1335,6 +1336,7 @@ async fn serve_demo(
                             upload_token: Some(token),
                             text: caption,
                             code: vec![],
+                            custom_emoji: vec![],
                             date: now,
                             out: true,
                             photo: is_photo.then_some((640, 480)),
@@ -1393,6 +1395,7 @@ async fn serve_demo(
                         upload_token: None,
                         text: origin.text,
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                         out: true,
                         photo: origin.photo,
@@ -1508,6 +1511,7 @@ async fn serve_demo(
                         id: msg_id,
                         text,
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                     });
                 }
@@ -1659,6 +1663,7 @@ async fn serve_demo(
                         upload_token: None,
                         text: format!("Topic \u{201c}{title}\u{201d} created"),
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                         out: false,
                         photo: None,
@@ -1696,6 +1701,7 @@ async fn serve_demo(
                         upload_token: None,
                         text,
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                         out: true,
                         photo: None,
@@ -1784,6 +1790,7 @@ async fn serve_demo(
                         upload_token: None,
                         text: String::new(),
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                         out: true,
                         photo: None,
@@ -1972,6 +1979,7 @@ async fn serve_demo(
                     upload_token: None,
                     text,
                     code: vec![],
+                    custom_emoji: vec![],
                     date,
                     out: false,
                     photo: None,
@@ -2356,6 +2364,8 @@ struct Downloads {
     sticker_refs: Mutex<HashMap<i64, (i64, Vec<u8>)>>,
     /// On-disk picker thumbnails: `doc_id -> path`.
     thumbs: Mutex<HashMap<i64, String>>,
+    /// Custom emoji paths; `None` marks a queued resolution/download.
+    custom_emoji: Mutex<HashMap<i64, Option<PathBuf>>>,
     tasks: Mutex<tokio::task::JoinSet<()>>,
     sem: Arc<Semaphore>,
     /// Picker thumbnails use their own small budget so user-initiated
@@ -2374,6 +2384,7 @@ impl Downloads {
             stickers: Mutex::new(HashMap::new()),
             sticker_refs: Mutex::new(HashMap::new()),
             thumbs: Mutex::new(HashMap::new()),
+            custom_emoji: Mutex::new(HashMap::new()),
             tasks: Mutex::new(tokio::task::JoinSet::new()),
             sem: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
             thumb_sem: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
@@ -2402,6 +2413,7 @@ impl Downloads {
         self.stickers.lock().unwrap().clear();
         self.sticker_refs.lock().unwrap().clear();
         self.thumbs.lock().unwrap().clear();
+        self.custom_emoji.lock().unwrap().clear();
         clear_cache_dirs(&self.cache);
     }
 
@@ -2610,6 +2622,7 @@ fn msg_row_from_info(
                 block: c.block,
             })
             .collect(),
+        custom_emoji: m.custom_emoji,
         date: m.date,
         out: m.out,
         photo_path: photo.as_ref().and_then(|_| downloads.path(chat_id, m.id)),
@@ -2826,6 +2839,14 @@ async fn serve(
                                 title: title.clone(),
                                 rows,
                             });
+                            spawn_custom_emoji_downloads(
+                                &tg,
+                                ui_tx,
+                                &downloads,
+                                msgs.iter().flat_map(|message| {
+                                    message.custom_emoji.iter().map(|entity| entity.document_id)
+                                }),
+                            );
                             // Warm photo thumbnails for any new photo messages.
                             for m in &msgs {
                                 if matches!(m.media, Some(tg::model::MediaKind::Photo { .. })) {
@@ -2889,7 +2910,7 @@ async fn serve(
                     }
                 }
             }
-            handle_update(ui_tx, update, peers, open_id);
+            handle_update(&tg, ui_tx, &downloads, update, peers, open_id);
         };
         if let Ok(Ok(update)) =
             tokio::time::timeout(std::time::Duration::from_millis(200), updates.next()).await
@@ -2915,7 +2936,9 @@ async fn serve(
 }
 
 fn handle_update(
+    tg: &Arc<Telegram>,
     ui_tx: &mpsc::UnboundedSender<UiMessage>,
+    downloads: &Arc<Downloads>,
     update: Update,
     peers: &HashMap<i64, (String, PeerRef)>,
     open_id: Option<i64>,
@@ -2928,6 +2951,18 @@ fn handle_update(
                 };
                 let (photo, doc, sticker) =
                     media_to_row(tg::client::media_kind(msg.media().as_ref()));
+                let custom_emoji = msg
+                    .fmt_entities()
+                    .map(|entities| {
+                        tg::custom_emoji::extract_custom_emoji(msg.text(), entities)
+                    })
+                    .unwrap_or_default();
+                spawn_custom_emoji_downloads(
+                    tg,
+                    ui_tx,
+                    downloads,
+                    custom_emoji.iter().map(|entity| entity.document_id),
+                );
                 let forwarded_from = msg.forward_header().as_ref().and_then(|h| {
                     // Same resolution as history rows: the header's plain name
                     // wins, else look up the origin chat in the dialog list.
@@ -2963,6 +2998,7 @@ fn handle_update(
                             block: c.block,
                         })
                         .collect(),
+                    custom_emoji,
                     date: msg.date().as_second() as i32,
                     out: msg.outgoing(),
                     photo,
@@ -2996,11 +3032,24 @@ fn handle_update(
                 let Some(chat_id) = peer.id().bot_api_dialog_id() else {
                     return;
                 };
+                let custom_emoji = msg
+                    .fmt_entities()
+                    .map(|entities| {
+                        tg::custom_emoji::extract_custom_emoji(msg.text(), entities)
+                    })
+                    .unwrap_or_default();
+                spawn_custom_emoji_downloads(
+                    tg,
+                    ui_tx,
+                    downloads,
+                    custom_emoji.iter().map(|entity| entity.document_id),
+                );
                 let _ = ui_tx.send(UiMessage::MessageEdited {
                     chat_id,
                     id: msg.id(),
                     text: msg.text().to_string(),
                     code: vec![],
+                    custom_emoji,
                     date: msg.date().as_second() as i32,
                 });
             }
@@ -3330,6 +3379,7 @@ fn echo_sent(
         upload_token,
         text,
         code: vec![],
+        custom_emoji: vec![],
         date,
         out: true,
         photo: None,
@@ -3377,6 +3427,14 @@ async fn handle_request(
                         title: title.clone(),
                         rows: msgs.clone(),
                     });
+                    spawn_custom_emoji_downloads(
+                        tg,
+                        ui_tx,
+                        downloads,
+                        msgs.iter().flat_map(|message| {
+                            message.custom_emoji.iter().map(|entity| entity.document_id)
+                        }),
+                    );
                     // Fetch photo thumbnails asynchronously: the conversation
                     // is shown immediately, thumbnails stream in as they come.
                     for m in &msgs {
@@ -3758,6 +3816,14 @@ async fn handle_request(
                     }
                 },
             };
+            spawn_custom_emoji_downloads(
+                tg,
+                ui_tx,
+                downloads,
+                hits.iter().flat_map(|hit| {
+                    hit.row.custom_emoji.iter().map(|entity| entity.document_id)
+                }),
+            );
             let _ = ui_tx.send(UiMessage::SearchResults {
                 id,
                 query,
@@ -4082,6 +4148,14 @@ async fn handle_request(
                             .iter()
                             .map(|m| msg_row_from_info(m.clone(), id, downloads, peers))
                             .collect();
+                        spawn_custom_emoji_downloads(
+                            tg,
+                            ui_tx,
+                            downloads,
+                            rows.iter().flat_map(|message| {
+                                message.custom_emoji.iter().map(|entity| entity.document_id)
+                            }),
+                        );
                         let _ = ui_tx.send(UiMessage::TopicMessages {
                             id,
                             root: topic_root,
