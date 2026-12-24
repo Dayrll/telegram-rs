@@ -40,14 +40,13 @@ use super::model::TopicInfo;
 /// How many topics one listing page asks for (a forum rarely has more).
 const TOPICS_LIMIT: i32 = 100;
 
-/// Fresh `random_id` for idempotent send/create calls (second clock in the
-/// high bits, sub-second nanos in the low ones — collision-free enough for
-/// a desktop client).
-fn random_id() -> i64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    ((now.as_secs() as i64) << 20) ^ (now.subsec_nanos() as i64)
+/// Fresh cryptographic `random_id` for idempotent send/create calls.
+fn random_id() -> std::io::Result<i64> {
+    use chacha20poly1305::aead::Generate;
+
+    <[u8; 8]>::try_generate()
+        .map(i64::from_le_bytes)
+        .map_err(std::io::Error::other)
 }
 
 impl Telegram {
@@ -134,7 +133,7 @@ impl Telegram {
                 title: title.to_string(),
                 icon_color: None,
                 icon_emoji_id: None,
-                random_id: random_id(),
+                random_id: random_id()?,
                 send_as: None,
             })
             .await
@@ -201,7 +200,7 @@ impl Telegram {
                     },
                 )),
                 message: text.to_string(),
-                random_id: random_id(),
+                random_id: random_id()?,
                 reply_markup: None,
                 entities: None,
                 schedule_date: None,
