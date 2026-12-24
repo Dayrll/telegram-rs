@@ -122,7 +122,7 @@ pub fn uv16_span_to_bytes(
         (units == target).then_some(text.len())
     }
     let start = uv16_to_byte(text, uv16_offset)?;
-    let end = uv16_to_byte(text, uv16_offset + uv16_len)?;
+    let end = uv16_to_byte(text, uv16_offset.checked_add(uv16_len)?)?;
     (start <= end).then_some((start, end))
 }
 
@@ -256,4 +256,14 @@ pub struct AuthSession {
     pub current: bool,
     /// Server-side id used by `account.resetAuthorization`.
     pub hash: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uv16_span_to_bytes;
+
+    #[test]
+    fn utf16_span_overflow_is_out_of_bounds() {
+        assert_eq!(uv16_span_to_bytes("hello", 1, usize::MAX), None);
+    }
 }
