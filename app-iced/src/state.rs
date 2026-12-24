@@ -2125,6 +2125,13 @@ impl State {
         });
     }
 
+    fn reset_schedule(&mut self) {
+        self.schedule_at = None;
+        self.schedule_popup = false;
+        self.schedule_custom_edit = false;
+        self.schedule_custom_input.clear();
+    }
+
     /// Opens/closes the composer's schedule popover.
     pub fn toggle_schedule_popup(&mut self) {
         self.schedule_popup = !self.schedule_popup;
@@ -2576,8 +2583,7 @@ impl State {
         self.edit_draft = None;
         self.composer.clear();
         self.drafts.clear();
-        self.schedule_at = None;
-        self.schedule_popup = false;
+        self.reset_schedule();
         self.privacy.clear();
         self.viewer = None;
         self.reply_target = None;
@@ -2762,11 +2768,9 @@ impl State {
                             schedule_at: self.schedule_at,
                             random_id,
                         });
-                    // The pending schedule (if any) is consumed by this send.
-                    self.schedule_at = None;
-                    self.schedule_popup = false;
                 }
             }
+            self.reset_schedule();
             self.typing = false;
         }
         if let Some(id) = self.open_chat {
@@ -2938,6 +2942,7 @@ impl State {
         // the composer is reset, then restore the target chat's draft.
         let prev = self.open_chat;
         self.save_draft_if_open(prev);
+        self.reset_schedule();
         self.playing_voice = None;
         self.voice_playing = false;
         self.voice_elapsed = 0.0;
@@ -2986,6 +2991,7 @@ impl State {
     pub fn close_chat(&mut self) {
         self.restore_edit_draft();
         self.save_draft_if_open(self.open_chat);
+        self.reset_schedule();
         self.open_chat = None;
         self.composer.clear();
         self.messages.clear();
@@ -4746,6 +4752,19 @@ mod tests {
                 }
             )
         }));
+    }
+
+    #[test]
+    fn schedule_state_is_consumed_and_reset_on_chat_transitions() {
+        let (mut state, _) = demo_state();
+        state.schedule_custom_input = "2026-09-01 12:00".into();
+        state.set_schedule(Some(123));
+        state.schedule_custom_edit = true;
+        state.open_chat(7);
+        assert_eq!(state.schedule_at, None);
+        assert!(!state.schedule_popup);
+        assert!(!state.schedule_custom_edit);
+        assert!(state.schedule_custom_input.is_empty());
     }
 
     #[test]
