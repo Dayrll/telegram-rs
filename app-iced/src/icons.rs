@@ -687,8 +687,11 @@ fn draw_icon(pixmap: &mut Pixmap, kind: Icon, cx: f32, cy: f32, size: f32, color
 
 /// Renders an icon into a `Pixmap` and returns its size (in pixels).
 fn render(kind: Icon, color: (u8, u8, u8), px: u32) -> (Pixmap, u32) {
+    // Tiny-skia has no zero-sized pixmaps. Keep the public logo renderer
+    // total as well: a zero request produces the smallest valid surface.
+    let px = px.max(1);
     let size = px as f32;
-    let mut pixmap = Pixmap::new(px, px).expect("icon pixmap");
+    let mut pixmap = Pixmap::new(px, px).expect("nonzero icon pixmap");
     draw_icon(&mut pixmap, kind, size / 2.0, size / 2.0, size, color);
     (pixmap, px)
 }
@@ -712,6 +715,9 @@ pub fn icon<'a, M>(kind: Icon, color: (u8, u8, u8), px: f32) -> iced::Element<'a
 where
     M: 'a,
 {
+    if !px.is_finite() || px <= 0.0 {
+        return iced::widget::Space::new().width(0.0).height(0.0).into();
+    }
     let physical = (px * 2.0).ceil() as u32;
     let handle = cached_handle(kind, color, physical);
     image(handle)
@@ -799,6 +805,16 @@ mod tests {
     }
 
     #[test]
+    fn invalid_icon_sizes_do_not_rasterize_or_panic() {
+        for px in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let element = icon::<()>(Icon::Logo, (255, 255, 255), px);
+            assert_eq!(element.as_widget().size_hint().width, Length::Fixed(0.0));
+            assert_eq!(element.as_widget().size_hint().height, Length::Fixed(0.0));
+        }
+        assert_eq!(render_logo_rgba(0).width(), 1);
+        assert_eq!(render_logo_rgba(0).height(), 1);
+    }
+
     fn read_tick_has_more_pixels_than_single_tick() {
         let mut single = canvas();
         draw_icon(&mut single, Icon::Tick { read: false }, 40.0, 40.0, 24.0, (255, 255, 255));
