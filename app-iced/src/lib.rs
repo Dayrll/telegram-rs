@@ -719,7 +719,93 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
             }
             return Task::none();
         }
-        Message::Ui(ui) => {
+        Message::SwitchAccount(id) => {
+            app.switch_account(id);
+            return Task::none();
+        }
+        Message::AddAccount => {
+            if app.notice.as_ref().is_some_and(|n| n.starts_with("Could not load the account registry")) {
+                return Task::none();
+            }
+            match app.add_account() {
+                Ok(()) => app.notice = None,
+                Err(error) => app.notice = Some(format!("Could not add an account: {error}")),
+            }
+            return Task::none();
+        }
+        Message::AttachFile => {
+            let Some(id) = app.registry.active() else {
+                return Task::none();
+            };
+            return iced::Task::future(async move {
+                let picked = rfd::AsyncFileDialog::new()
+                    .set_title("Send a file")
+                    .pick_file()
+                    .await
+                    .map(|f| f.path().to_string_lossy().into_owned());
+                Message::FilePicked(id, picked)
+            });
+        }
+        Message::PasteImage => {
+            let Some(account) = app.active() else {
+                return Task::none();
+            };
+            let id = account.id;
+            let cache = account.state.paths.as_ref().map(AccountPaths::data);
+            return iced::Task::future(async move {
+                Message::FilePicked(id, cache.and_then(|cache| paste_clipboard_image(&cache)))
+            });
+        }
+        Message::FilePicked(id, path) => {
+            let Some(account) = app.accounts.get_mut(&id) else {
+                return Task::none();
+            };
+            return update_account(&mut account.state, Message::FilePicked(id, path));
+        }
+        Message::Ui(event) => {
+            let id = event.account;
+            if let UiMessage::LoggedOut { server_error } = &event.message {
+                app.remove_logged_out(id, server_error.clone());
+                return Task::none();
+            }
+            let label = match &event.message {
+                UiMessage::LoginOk { name } if !name.trim().is_empty() => Some(name.clone()),
+                UiMessage::MyProfile(profile) if !profile.name.trim().is_empty() => {
+                    Some(profile.name.clone())
+                }
+                _ => None,
+            };
+            let task = match app.accounts.get_mut(&id) {
+                Some(account) => {
+                    if let Some(label) = label {
+                        account.label = label.clone();
+                        app.notification_view.set_label(id, label);
+                    }
+                    update_account(&mut account.state, Message::Ui(event))
+                }
+                None => Task::none(),
+            };
+            app.sync_active();
+            return task;
+        }
+        _ => {}
+    }
+    let Some(account) = app.active_mut() else {
+        return Task::none();
+    };
+    let task = update_account(&mut account.state, msg);
+    app.sync_active();
+    task
+}
+
+fn update_account(state: &mut State, msg: Message) -> Task<Message> {
+    match msg {
+        Message::Ui(event) => {
+            if matches!(event.message, UiMessage::CacheCleared { .. }) {
+                clear_avatar_cache();
+                animated::clear_cache();
+            }
+            let ui = event.message;
             // Once the dialog list arrives: re-open the last-used chat when
             // one was persisted, else fall back to "open the first chat".
             if matches!(ui, UiMessage::Dialogs(_)) {
@@ -5194,6 +5280,58 @@ struct AvatarEntry {
     last_used: u64,
 }
 
+#[derive(Default)]
+struct AvatarCache {
+    entries: HashMap<AvatarKey, AvatarEntry>,
+    use_clock: u64,
+}
+
+impl AvatarCache {
+    const CAPACITY: usize = 128;
+
+    fn next_use(&mut self) -> u64 {
+        self.use_clock = self.use_clock.wrapping_add(1);
+        self.use_clock
+    }
+
+    fn get(&mut self, key: &AvatarKey) -> Option<Option<image::Handle>> {
+        let use_clock = self.next_use();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = use_clock;
+        Some(entry.handle.clone())
+    }
+
+    fn insert(&mut self, key: AvatarKey, handle: Option<image::Handle>) {
+        let last_used = self.next_use();
+        self.entries.insert(key, AvatarEntry { handle, last_used });
+        while self.entries.len() > Self::CAPACITY {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+static AVATAR_CACHE: std::sync::LazyLock<std::sync::Mutex<AvatarCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(AvatarCache::default()));
+
+fn avatar_cache() -> &'static std::sync::Mutex<AvatarCache> {
+    &AVATAR_CACHE
+}
+
+fn clear_avatar_cache() {
+    let cache = avatar_cache();
+    *cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = AvatarCache::default();
+}
+
+fn circular_avatar_handle(path: &str, size: f32) -> Option<image::Handle> {
+    let metadata = std::fs::metadata(path).ok()?;
     // Render at 2x so the circle stays crisp on HiDPI displays.
     let px = ((size * 2.0).round() as u32).max(8);
     let key = (path.to_string(), px);
@@ -5676,6 +5814,28 @@ mod tests {
         let el = std::hint::black_box(messages_list(&state, 820.0, 610.0));
         let _ = el;
         assert_eq!(state.messages.len(), 300);
+    }
+
+    #[test]
+    fn avatar_cache_retains_negative_entries_and_evicts_lru() {
+        let key = |n| AvatarKey {
+            path: format!("avatar-{n}"),
+            px: 32,
+            len: n,
+            modified: None,
+        };
+        let mut cache = AvatarCache::default();
+        cache.insert(key(0), None);
+        assert_eq!(cache.get(&key(0)), Some(None));
+        for n in 1..=AvatarCache::CAPACITY as u64 {
+            cache.insert(
+                key(n),
+                Some(image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0])),
+            );
+        }
+        assert_eq!(cache.entries.len(), AvatarCache::CAPACITY);
+        assert!(!cache.entries.contains_key(&key(0)));
+        assert!(cache.entries.contains_key(&key(AvatarCache::CAPACITY as u64)));
     }
 
     #[test]
