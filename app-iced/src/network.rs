@@ -1246,7 +1246,13 @@ async fn serve_demo(
                         msg_id: (id == 1002).then_some(1),
                     });
                 }
-                Request::SendMessage { id, text, reply_to, schedule_at: _ } => {
+                Request::SendMessage {
+                    id,
+                    text,
+                    reply_to,
+                    schedule_at: _,
+                    random_id,
+                } => {
                     let nid = next_id;
                     next_id += 1;
                     // The server would echo the outgoing message back through
@@ -1254,6 +1260,8 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::NewMessage {
                         chat_id: id,
                         id: nid,
+                        random_id: Some(random_id),
+                        upload_token: None,
                         text,
                         code: vec![],
                         date: now,
@@ -1309,6 +1317,8 @@ async fn serve_demo(
                         let _ = ui_tx.send(UiMessage::NewMessage {
                             chat_id: id,
                             id: nid,
+                            random_id: None,
+                            upload_token: Some(token),
                             text: caption,
                             code: vec![],
                             date: now,
@@ -1365,6 +1375,8 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::NewMessage {
                         chat_id: to_chat,
                         id: nid,
+                        random_id: None,
+                        upload_token: None,
                         text: origin.text,
                         code: vec![],
                         date: now,
@@ -1614,6 +1626,8 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::NewMessage {
                         chat_id: id,
                         id: nid,
+                        random_id: None,
+                        upload_token: None,
                         text: format!("Topic \u{201c}{title}\u{201d} created"),
                         code: vec![],
                         date: now,
@@ -1639,6 +1653,7 @@ async fn serve_demo(
                     id,
                     text,
                     topic_root,
+                    random_id,
                 } => {
                     let nid = next_id;
                     next_id += 1;
@@ -1648,6 +1663,8 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::NewMessage {
                         chat_id: id,
                         id: nid,
+                        random_id: Some(random_id),
+                        upload_token: None,
                         text,
                         code: vec![],
                         date: now,
@@ -1731,6 +1748,8 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::NewMessage {
                         chat_id: id,
                         id: nid,
+                        random_id: None,
+                        upload_token: None,
                         text: String::new(),
                         code: vec![],
                         date: now,
@@ -1918,6 +1937,8 @@ async fn serve_demo(
                 let _ = ui_tx.send(UiMessage::NewMessage {
                     chat_id: 1001,
                     id: next_id,
+                    random_id: None,
+                    upload_token: None,
                     text,
                     code: vec![],
                     date,
@@ -2887,6 +2908,8 @@ fn handle_update(
                 let _ = ui_tx.send(UiMessage::NewMessage {
                     chat_id,
                     id: msg.id(),
+                    random_id: None,
+                    upload_token: None,
                     text: msg.text().to_string(),
                     code: code_entities_of(&msg)
                         .into_iter()
@@ -3125,6 +3148,148 @@ fn participant_to_bridge(p: tg::model::ParticipantRow) -> ParticipantRow {
     }
 }
 
+/// Sends plain or topic text with the UI's random id so the server response
+/// can replace the optimistic row instead of leaving a duplicate behind.
+async fn send_text(
+    tg: &Telegram,
+    peer: PeerRef,
+    text: &str,
+    reply_to: Option<i32>,
+    topic_root: Option<i32>,
+    schedule_at: Option<i64>,
+    random_id: i64,
+) -> anyhow::Result<i32> {
+    let reply_to = reply_to.map_or_else(
+        || {
+            topic_root.map(|root| {
+                tl::enums::InputReplyTo::Message(tl::types::InputReplyToMessage {
+                    reply_to_msg_id: 0,
+                    top_msg_id: Some(root),
+                    reply_to_peer_id: None,
+                    quote_text: None,
+                    quote_entities: None,
+                    quote_offset: None,
+                    quote_rich: None,
+                    poll_option: None,
+                    monoforum_peer_id: None,
+                    todo_item_id: None,
+                })
+            })
+        },
+        |msg_id| {
+            Some(tl::enums::InputReplyTo::Message(
+                tl::types::InputReplyToMessage {
+                    reply_to_msg_id: msg_id,
+                    top_msg_id: None,
+                    reply_to_peer_id: None,
+                    quote_text: None,
+                    quote_entities: None,
+                    quote_offset: None,
+                    quote_rich: None,
+                    poll_option: None,
+                    monoforum_peer_id: None,
+                    todo_item_id: None,
+                },
+            ))
+        },
+    );
+    let updates = tg
+        .client()
+        .invoke(&tl::functions::messages::SendMessage {
+            no_webpage: false,
+            silent: false,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            rich_message: None,
+            invert_media: false,
+            allow_paid_floodskip: false,
+            peer: peer.into(),
+            reply_to,
+            message: text.to_string(),
+            random_id,
+            reply_markup: None,
+            entities: None,
+            schedule_date: schedule_at.map(|secs| secs as i32),
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+        })
+        .await?;
+    sent_message_id(updates, random_id)
+        .ok_or_else(|| anyhow::anyhow!("server returned no id for the sent message"))
+}
+
+fn sent_message_id(updates: tl::enums::Updates, random_id: i64) -> Option<i32> {
+    fn from_updates(updates: &[tl::enums::Update], random_id: i64) -> Option<i32> {
+        updates
+            .iter()
+            .find_map(|update| match update {
+                tl::enums::Update::MessageId(u) if u.random_id == random_id => Some(u.id),
+                _ => None,
+            })
+            .or_else(|| {
+                updates.iter().find_map(|update| match update {
+                    tl::enums::Update::NewMessage(u) => match &u.message {
+                        tl::enums::Message::Message(m) => Some(m.id),
+                        tl::enums::Message::Service(m) => Some(m.id),
+                        tl::enums::Message::Empty(m) => Some(m.id),
+                    },
+                    tl::enums::Update::NewChannelMessage(u) => match &u.message {
+                        tl::enums::Message::Message(m) => Some(m.id),
+                        tl::enums::Message::Service(m) => Some(m.id),
+                        tl::enums::Message::Empty(m) => Some(m.id),
+                    },
+                    _ => None,
+                })
+            })
+    }
+
+    match updates {
+        tl::enums::Updates::UpdateShortSentMessage(u) => Some(u.id),
+        tl::enums::Updates::Updates(u) => from_updates(&u.updates, random_id),
+        tl::enums::Updates::UpdatesCombined(u) => from_updates(&u.updates, random_id),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn echo_sent(
+    ui_tx: &AccountUiSender,
+    chat_id: i64,
+    id: i32,
+    text: String,
+    date: i32,
+    reply_to: Option<i32>,
+    reply_to_top: Option<i32>,
+    random_id: Option<i64>,
+    upload_token: Option<u64>,
+) {
+    let _ = ui_tx.send(UiMessage::NewMessage {
+        chat_id,
+        id,
+        random_id,
+        upload_token,
+        text,
+        code: vec![],
+        date,
+        out: true,
+        photo: None,
+        doc: None,
+        sticker: None,
+        reply_to,
+        reply_to_top,
+        forwarded_from: None,
+        sender_name: None,
+        sender_id: None,
+        reactions: vec![],
+    });
+}
+
 async fn handle_request(
     tg: &Arc<Telegram>,
     ui_tx: &mpsc::UnboundedSender<UiMessage>,
@@ -3218,17 +3383,47 @@ async fn handle_request(
                 );
             }
         }
-        Request::SendMessage { id, text, reply_to, schedule_at } => match peers.get(&id) {
+        Request::SendMessage {
+            id,
+            text,
+            reply_to,
+            schedule_at,
+            random_id,
+        } => match peers.get(&id) {
             Some((_, peer_ref)) => {
-                let schedule = schedule_at.map(|secs| {
-                    std::time::SystemTime::UNIX_EPOCH
-                        + std::time::Duration::from_secs(secs as u64)
-                });
-                if let Err(e) = tg
-                    .send_message(peer_ref, &text, reply_to, schedule)
-                    .await
+                match send_text(
+                    tg,
+                    *peer_ref,
+                    &text,
+                    reply_to,
+                    None,
+                    schedule_at,
+                    random_id,
+                )
+                .await
                 {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                    Ok(msg_id) => {
+                        let date = schedule_at.unwrap_or_else(|| {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs() as i64
+                        }) as i32;
+                        echo_sent(
+                            ui_tx,
+                            id,
+                            msg_id,
+                            text,
+                            date,
+                            reply_to,
+                            reply_to,
+                            Some(random_id),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                    }
                 }
             }
             None => {
@@ -3849,10 +4044,40 @@ async fn handle_request(
             id,
             text,
             topic_root,
+            random_id,
         } => match peers.get(&id) {
             Some((_, peer_ref)) => {
-                if let Err(e) = tg.send_to_topic(peer_ref, &text, topic_root).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                match send_text(
+                    tg,
+                    *peer_ref,
+                    &text,
+                    None,
+                    Some(topic_root),
+                    None,
+                    random_id,
+                )
+                .await
+                {
+                    Ok(msg_id) => {
+                        let date = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs() as i32;
+                        echo_sent(
+                            ui_tx,
+                            id,
+                            msg_id,
+                            text,
+                            date,
+                            Some(topic_root),
+                            Some(topic_root),
+                            Some(random_id),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                    }
                 }
             }
             None => {
@@ -3993,7 +4218,22 @@ fn spawn_upload(
             .await;
         cleanup_clipboard_temp(&path);
         match result {
-            Ok(_) => {
+            Ok(msg_id) => {
+                let date = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i32;
+                echo_sent(
+                    &ui_tx,
+                    chat_id,
+                    msg_id,
+                    caption,
+                    date,
+                    reply_to,
+                    reply_to,
+                    None,
+                    Some(token),
+                );
                 let _ = ui_tx.send(UiMessage::UploadDone { chat_id, token });
             }
             Err(e) => {
@@ -4215,6 +4455,27 @@ pub type UnboundedSender<T> = mpsc::UnboundedSender<T>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sent_message_id_uses_the_request_random_id() {
+        let updates = tl::enums::Updates::Updates(tl::types::Updates {
+            updates: vec![
+                tl::enums::Update::MessageId(tl::types::UpdateMessageId {
+                    random_id: 8,
+                    id: 99,
+                }),
+                tl::enums::Update::MessageId(tl::types::UpdateMessageId {
+                    random_id: 7,
+                    id: 42,
+                }),
+            ],
+            users: vec![],
+            chats: vec![],
+            date: 0,
+            seq: 0,
+        });
+        assert_eq!(sent_message_id(updates, 7), Some(42));
+    }
 
     #[test]
     fn legacy_data_dir_migrates_once() {
