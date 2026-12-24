@@ -1149,7 +1149,7 @@ impl State {
                 }
                 self.retain_message_stores(&ids);
                 if self.editing.is_some_and(|e| ids.contains(&e)) {
-                    self.editing = None;
+                    self.restore_edit_draft();
                 }
                 if self.pinned_id.is_some_and(|p| ids.contains(&p)) {
                     self.pinned_id = None;
@@ -1906,7 +1906,7 @@ impl State {
         });
         self.retain_message_stores(&[m.id]);
         if self.editing == Some(m.id) {
-            self.editing = None;
+            self.restore_edit_draft();
         }
         if self.pinned_id == Some(m.id) {
             self.pinned_id = None;
@@ -3320,7 +3320,7 @@ impl State {
         if self.context_menu.take().is_some() {
             self.invalidate_layout();
         }
-        self.editing = None;
+        self.restore_edit_draft();
     }
 }
 
@@ -4033,6 +4033,24 @@ mod tests {
         state.submit();
         assert_eq!(state.composer, "unfinished draft");
         assert_eq!(state.messages[1].text, "replacement");
+    }
+
+    #[test]
+    fn back_and_delete_restore_the_displaced_edit_draft() {
+        let (mut state, _) = demo_state();
+        state.composer = "draft".into();
+        state.open_context(1);
+        state.context_edit();
+        state.back();
+        assert_eq!(state.composer, "draft");
+        assert_eq!(state.editing, None);
+
+        state.open_context(1);
+        state.context_edit();
+        state.open_context(1);
+        state.context_delete();
+        assert_eq!(state.composer, "draft");
+        assert_eq!(state.editing, None);
     }
 
     #[test]
