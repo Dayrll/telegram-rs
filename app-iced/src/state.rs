@@ -950,12 +950,32 @@ impl State {
                     // The latest pinned row in the payload seeds the banner;
                     // the authoritative `PinnedMessage` (fetched right after)
                     // overrides it.
-                    self.pinned_id = rows.iter().rev().find(|m| m.pinned).map(|m| m.id);
-                    // `messages` is the topic-filtered view of the history.
-                    self.topic_all_messages = rows;
-                    self.messages = Self::topic_view(&self.topic_all_messages, self.topic_selected);
+                    // Reconcile rather than replace: a refresh must not erase
+                    // optimistic sends, upload progress, downloaded paths or
+                    // read marks learned after the request was issued.
+                    Self::reconcile_snapshot(&mut self.topic_all_messages, rows);
+                    self.pinned_id = self
+                        .topic_all_messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.pinned)
+                        .map(|m| m.id);
+                    for (root, thread) in &mut self.topic_messages {
+                        for row in self
+                            .topic_all_messages
+                            .iter()
+                            .filter(|m| Self::topic_in_thread(m, *root))
+                        {
+                            Self::merge_new_message(thread, row.clone());
+                        }
+                    }
+                    self.apply_topic_filter();
                     self.loading = false;
-                    self.editing = None;
+                    if self.editing.is_some_and(|id| {
+                        !self.topic_all_messages.iter().any(|m| m.id == id)
+                    }) {
+                        self.restore_edit_draft();
+                    }
                     self.context_menu = None;
                     // Scroll to the bottom on open, or when a new message
                     // arrived (not for a plain edit/refresh).
@@ -970,10 +990,14 @@ impl State {
                 // Cache the on-demand thread and retain the same rows in the
                 // full history, so switching between views never loses them.
                 if self.open_chat == Some(id) {
-                    for row in &rows {
+                    if let Some(thread) = self.topic_messages.get_mut(&root) {
+                        Self::reconcile_snapshot(thread, rows);
+                    } else {
+                        self.topic_messages.insert(root, rows);
+                    }
+                    for row in self.topic_messages.get(&root).into_iter().flatten() {
                         Self::merge_new_message(&mut self.topic_all_messages, row.clone());
                     }
-                    self.topic_messages.insert(root, rows);
                     if self.topic_selected == Some(root) {
                         self.apply_topic_filter();
                         self.loading = false;
@@ -2315,6 +2339,43 @@ impl State {
         }
     }
 
+    fn preserve_local_metadata(row: &mut MsgRow, old: &MsgRow) {
+        row.read |= old.read;
+        if row.photo_path.is_none() {
+            row.photo_path = old.photo_path.clone();
+        }
+        if row.doc_path.is_none() {
+            row.doc_path = old.doc_path.clone();
+        }
+        if row.sticker_path.is_none() {
+            row.sticker_path = old.sticker_path.clone();
+        }
+    }
+
+    /// Replaces server-known rows with a fresh snapshot while retaining local
+    /// pending rows and metadata learned through live events.
+    fn reconcile_snapshot(rows: &mut Vec<MsgRow>, snapshot: Vec<MsgRow>) {
+        let previous = std::mem::take(rows);
+        let mut reconciled = snapshot;
+        for old in previous {
+            if old.id == 0 {
+                let echoed = reconciled.iter_mut().find(|row| {
+                    (row.random_id.is_some() && row.random_id == old.random_id)
+                        || (row.upload_token.is_some() && row.upload_token == old.upload_token)
+                });
+                if let Some(row) = echoed {
+                    Self::preserve_local_metadata(row, &old);
+                    row.uploading = None;
+                } else {
+                    Self::merge_new_message(&mut reconciled, old);
+                }
+            } else if let Some(row) = reconciled.iter_mut().find(|row| row.id == old.id) {
+                Self::preserve_local_metadata(row, &old);
+            }
+        }
+        *rows = reconciled;
+    }
+
     /// Applies an in-place update to the visible history, the full history,
     /// and every on-demand topic cache holding a clone of the same message.
     fn mutate_message_stores(&mut self, mut update: impl FnMut(&mut MsgRow)) {
@@ -2356,17 +2417,21 @@ impl State {
     /// a row store: updates a known id, dedupes the optimistic `id == 0`
     /// send, or appends.
     fn merge_new_message(rows: &mut Vec<MsgRow>, row: MsgRow) {
-        if let Some(m) = rows.iter_mut().find(|m| m.id == row.id) {
-            m.text = row.text;
-            m.out = row.out;
-            m.photo = row.photo;
-            m.doc = row.doc;
-            m.sticker = row.sticker;
-            m.reply_to = row.reply_to;
-            m.reply_to_top = row.reply_to_top;
-            m.forwarded_from = row.forwarded_from;
-            m.uploading = None;
-        } else if let Some(i) = rows.iter().position(|m| {
+        if row.id != 0 {
+            if let Some(m) = rows.iter_mut().find(|m| m.id == row.id) {
+                m.text = row.text;
+                m.out = row.out;
+                m.photo = row.photo;
+                m.doc = row.doc;
+                m.sticker = row.sticker;
+                m.reply_to = row.reply_to;
+                m.reply_to_top = row.reply_to_top;
+                m.forwarded_from = row.forwarded_from;
+                m.uploading = None;
+                return;
+            }
+        }
+        if let Some(i) = rows.iter().position(|m| {
             m.id == 0
                 && ((row.random_id.is_some() && m.random_id == row.random_id)
                     || (row.upload_token.is_some() && m.upload_token == row.upload_token))
@@ -2380,21 +2445,22 @@ impl State {
             m.doc_path = optimistic.doc_path;
             m.sticker_path = optimistic.sticker_path;
             m.uploading = None;
-        } else {
-            // Pending local rows have no server timestamp and stay at the
-            // bottom. Server rows insert by their chronological key rather
-            // than assuming every live event is newer than loaded history.
-            let pos = rows.iter().position(|m| {
-                if row.id == 0 {
-                    false
-                } else if m.id == 0 {
-                    true
-                } else {
-                    (row.date, row.id) < (m.date, m.id)
-                }
-            });
-            rows.insert(pos.unwrap_or(rows.len()), row);
+            return;
         }
+
+        // Pending local rows have no server timestamp and stay at the
+        // bottom. Server rows insert by their chronological key rather
+        // than assuming every live event is newer than loaded history.
+        let pos = rows.iter().position(|m| {
+            if row.id == 0 {
+                false
+            } else if m.id == 0 {
+                true
+            } else {
+                (row.date, row.id) < (m.date, m.id)
+            }
+        });
+        rows.insert(pos.unwrap_or(rows.len()), row);
     }
 
     /// Chips-bar visibility: forum chats with a loaded topic list only
@@ -4293,6 +4359,39 @@ mod tests {
         assert!(matches!(reqs[0], Request::OpenChat { id: 7 }));
         assert!(matches!(reqs[1], Request::MarkRead { id: 7 }));
         assert!(matches!(reqs[2], Request::GetTopics { id: 7 }));
+    }
+
+    #[test]
+    fn message_snapshots_preserve_local_progress_and_editing() {
+        let (mut state, _) = demo_state();
+        state.topic_all_messages = state.messages.clone();
+        state.topic_all_messages[1].read = true;
+        state.topic_all_messages[1].photo_path = Some("/tmp/cached.jpg".into());
+        state.topic_all_messages.push(MsgRow {
+            random_id: Some(10),
+            ..MsgRow::text(0, "pending text", 0, true)
+        });
+        state.topic_all_messages.push(MsgRow {
+            uploading: Some(0.4),
+            upload_token: Some(20),
+            ..MsgRow::text(0, "pending upload", 0, true)
+        });
+        state.editing = Some(2);
+        state.composer = "edit in progress".into();
+        state.on_message(UiMessage::Messages {
+            id: 42,
+            title: "Chat".into(),
+            rows: vec![
+                MsgRow::text(1, "incoming", 100, false),
+                MsgRow::text(2, "mine", 200, true),
+            ],
+        });
+        assert!(state.messages[1].read);
+        assert_eq!(state.messages[1].photo_path.as_deref(), Some("/tmp/cached.jpg"));
+        assert_eq!(state.editing, Some(2));
+        assert_eq!(state.composer, "edit in progress");
+        assert!(state.messages.iter().any(|m| m.random_id == Some(10)));
+        assert!(state.messages.iter().any(|m| m.uploading == Some(0.4)));
     }
 
     #[test]
