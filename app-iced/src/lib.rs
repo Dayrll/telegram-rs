@@ -614,8 +614,8 @@ pub enum Message {
     },
     /// Periodic tick while a voice note is playing (progress + completion).
     VoiceTick,
-    /// The voice progress slider was moved: seek to `f32` seconds.
-    VoiceSeek(f32),
+    /// A voice progress slider was moved: seek its own message to `secs`.
+    VoiceSeek { msg_id: i32, secs: f32 },
     /// A link inside a message was clicked: open it in the system browser.
     OpenUrl(String),
     /// Composer text changed.
@@ -886,7 +886,11 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
             }
         }
         Message::VoiceTick => state.on_voice_tick(),
-        Message::VoiceSeek(secs) => state.voice_seek(secs),
+        Message::VoiceSeek { msg_id, secs } => {
+            if state.playing_voice.as_ref().is_some_and(|(_, id, _)| *id == msg_id) {
+                state.voice_seek(secs);
+            }
+        }
         Message::OpenUrl(url) => {
             // Bare "www." links get a scheme so the opener accepts them.
             let url = if url.starts_with("www.") {
@@ -3751,11 +3755,10 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
                 // when the duration is known; the flat indicator otherwise.
                 let total = doc.duration.unwrap_or(0.0).max(0.0) as f32;
                 let bar: Element<'a> = if total > 0.0 {
-                    iced::widget::slider(
-                        0.0..=total,
-                        state.voice_elapsed.clamp(0.0, total),
-                        Message::VoiceSeek,
-                    )
+                    let elapsed = if is_this { state.voice_elapsed } else { 0.0 };
+                    iced::widget::slider(0.0..=total, elapsed.clamp(0.0, total), move |secs| {
+                        Message::VoiceSeek { msg_id: m.id, secs }
+                    })
                     .width(Length::Fill)
                     .style(voice_slider_style)
                     .into()
