@@ -327,9 +327,28 @@ fn code_font() -> iced::Font {
 /// `WordOrGlyph` wrapping: a word longer than the bubble (a long URL) breaks
 /// at glyph level instead of overflowing.
 fn message_body<'a>(t: &'a str, code: &'a [CodeSpan]) -> Element<'a> {
-    // Split the text around `pre` (block) entities into alternating
-    // text / block parts (byte ranges relative to `t`).
-    let mut parts: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    let parts = message_body_parts(t, code);
+    match parts.as_slice() {
+        [] => inline_body(t, local_code(code, &(0..t.len()))),
+        [(r, true)] => code_block(lang_of(code, r), &t[r.clone()]),
+        [(r, false)] => inline_body(&t[r.clone()], local_code(code, r)),
+        _ => {
+            let mut col: iced::widget::Column<'a, Message> = column![].spacing(6);
+            for (r, is_block) in parts {
+                col = if is_block {
+                    col.push(code_block(lang_of(code, &r), &t[r.clone()]))
+                } else {
+                    col.push(inline_body(&t[r.clone()], local_code(code, &r)))
+                };
+            }
+            col.into()
+        }
+    }
+}
+
+/// Splits text around valid `pre` entities into alternating inline/block parts.
+fn message_body_parts(t: &str, code: &[CodeSpan]) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut parts = Vec::new();
     let mut cursor = 0usize;
     for c in code {
         if c.block.is_none() {
@@ -347,23 +366,7 @@ fn message_body<'a>(t: &'a str, code: &'a [CodeSpan]) -> Element<'a> {
     if cursor < t.len() {
         parts.push((cursor..t.len(), false));
     }
-
-    match parts.as_slice() {
-        [] => inline_body(t, local_code(code, &(0..t.len()))),
-        [(r, true)] => code_block(lang_of(code, r), &t[r.clone()]),
-        [(r, false)] => inline_body(&t[r.clone()], local_code(code, r)),
-        _ => {
-            let mut col: iced::widget::Column<'a, Message> = column![].spacing(6);
-            for (r, is_block) in parts {
-                col = if is_block {
-                    col.push(code_block(lang_of(code, &r), &t[r.clone()]))
-                } else {
-                    col.push(inline_body(&t[r.clone()], local_code(code, &r)))
-                };
-            }
-            col.into()
-        }
-    }
+    parts
 }
 
 /// A text-only message body (possibly with inline `code` spans styled
@@ -4906,15 +4909,108 @@ fn build_layout(state: &State, pane_w: f32, view_h: f32) -> crate::state::MsgLay
     }
 }
 
-/// Cheap O(1) estimate of `message_row`'s layout height for a pane width.
-///
-/// It has no text shaping: char count × an average glyph advance is enough for
-/// the spacer sizing, and any drift is absorbed by [`LIST_OVERSCAN`]. Must stay
-/// in lockstep with `message_row`'s paddings/widths (photo fills the bubble
-/// width with `Contain`, caption gets a 6 px gap, bubble padding is
-/// [`theme::layout::BUBBLE_PAD_X`]/[`theme::layout::BUBBLE_PAD_Y`]).
-fn est_row_height(m: &MsgRow, pane_w: f32) -> f32 {
-    // Stickers: fixed-size frameless block (image + timestamp + gaps).
+/// Measures text with the same paragraph engine, line height, shaping, and
+/// wrapping as the real widget. This runs only while rebuilding the layout
+/// cache; scrolling reuses the resulting geometry.
+fn measured_text_height(
+    content: &str,
+    code: Vec<(usize, usize)>,
+    width: f32,
+    size: f32,
+    font: iced::Font,
+) -> f32 {
+    use iced::advanced::graphics::text::Paragraph;
+    use iced::advanced::text::{LineHeight, Paragraph as _, Shaping, Wrapping};
+
+    macro_rules! text {
+        ($content:expr) => {
+            iced::advanced::Text {
+                content: $content,
+                bounds: iced::Size::new(width.max(1.0), f32::INFINITY),
+                size: size.into(),
+                line_height: LineHeight::default(),
+                font,
+                align_x: iced::advanced::text::Alignment::Default,
+                align_y: iced::alignment::Vertical::Top,
+                shaping: Shaping::Advanced,
+                wrapping: Wrapping::WordOrGlyph,
+            }
+        };
+    }
+    if let Some(spans) = body_spans(content, &code) {
+        Paragraph::with_spans(text!(spans.as_slice())).min_height()
+    } else {
+        Paragraph::with_text(text!(content)).min_height()
+    }
+}
+
+fn inline_height(t: &str, code: Vec<(usize, usize)>, width: f32) -> f32 {
+    measured_text_height(t, code, width, theme::font::MESSAGE, iced::Font::DEFAULT)
+}
+
+fn small_height(t: &str, width: f32) -> f32 {
+    measured_text_height(
+        t,
+        Vec::new(),
+        width,
+        theme::font::TIMESTAMP,
+        iced::Font::DEFAULT,
+    )
+}
+
+fn message_body_height(t: &str, code: &[CodeSpan], width: f32) -> f32 {
+    let parts = message_body_parts(t, code);
+    if parts.is_empty() {
+        return inline_height(t, local_code(code, &(0..t.len())), width);
+    }
+    let mut height = 0.0;
+    for (index, (range, is_block)) in parts.iter().enumerate() {
+        if index > 0 {
+            height += 6.0;
+        }
+        let body = &t[range.clone()];
+        height += if *is_block {
+            let tag = lang_of(code, range);
+            let tag_h = tag.map_or(0.0, |lang| {
+                measured_text_height(
+                    lang,
+                    Vec::new(),
+                    width - 20.0,
+                    theme::font::CODE_TAG,
+                    code_font(),
+                )
+            });
+            let body_h = measured_text_height(
+                body,
+                Vec::new(),
+                width - 20.0,
+                theme::font::CODE,
+                code_font(),
+            );
+            // Card padding and its one-pixel border on both sides.
+            16.0 + 2.0 + tag_h + if tag.is_some() { 6.0 } else { 0.0 } + body_h
+        } else {
+            inline_height(body, local_code(code, range), width)
+        };
+    }
+    height
+}
+
+/// Exact logical height of `message_row` for the current message contents and
+/// pane width. In particular, exterior timestamps can be taller than a short
+/// bubble, reactions add a second row, voice controls have their real slider
+/// height, and code cards include their language, padding, and border.
+fn est_row_height(state: &State, m: &MsgRow, pane_w: f32) -> f32 {
+    let timestamp_h = small_height(
+        &if m.date > 0 {
+            theme::cached_time(m.date)
+        } else {
+            String::new()
+        },
+        80.0,
+    );
+    let meta_h = timestamp_h.max(if m.out { 15.0 } else { 0.0 });
+
     if m.sticker.is_some() {
         let sender_h = if !m.out {
             m.sender_name.as_deref().map_or(0.0, |name| {
@@ -4925,43 +5021,88 @@ fn est_row_height(m: &MsgRow, pane_w: f32) -> f32 {
         };
         return sender_h + STICKER_SIZE + 4.0 + meta_h;
     }
+
     let bubble_w = if m.out { pane_w * 0.6 } else { pane_w * 0.7 };
     let inner = (bubble_w - 2.0 * theme::layout::BUBBLE_PAD_X).max(1.0);
-    let font_h = theme::font::MESSAGE;
-
-    // Quoted header (reply / forward): accent bar + 2 small lines + gap.
-    let quote_h = if m.reply_to.is_some() || m.forwarded_from.is_some() {
-        2.0 * theme::font::TIMESTAMP * 1.3 + 6.0
+    let sender = if !m.out {
+        m.sender_name
+            .as_ref()
+            .filter(|_| !m.text.is_empty() || m.photo.is_some() || m.doc.is_some())
     } else {
-        0.0
+        None
     };
-
-    // Group sender name line above the body.
-    let sender_h = if m.sender_name.is_some() && !m.out {
-        theme::font::TIMESTAMP * 1.3 + 4.0
+    let quote = if m.reply_to.is_some() {
+        Some(("Reply", m.reply_to.and_then(|id| {
+            state.messages.iter().find(|row| row.id == id).map(|row| {
+                crate::state::preview_text(&row.text, &row.photo, &row.doc, &row.sticker)
+            })
+        }).unwrap_or_else(|| "Original message".into())))
     } else {
         m.forwarded_from
             .as_ref()
             .map(|from| ("Forwarded", from.clone()))
     };
 
-    // Document card: icon row (~30 px) + optional caption.
-    let doc_h = if m.doc.is_some() { 34.0 } else { 0.0 };
-
-    // Photo: fills the bubble width with `Contain`; the optimistic
-    // (0,0)-dimensioned upload shows the progress strip instead.
-    let photo_h = match m.photo {
-        Some((w, h)) if w > 0 && h > 0 => inner * (h as f32 / w as f32),
-        Some(_) => 30.0,
-        None => 0.0,
-    };
-    let text_h = if m.text.is_empty() {
-        0.0
+    let body_h = if let Some(doc) = &m.doc {
+        let caption_h = if m.text.is_empty() {
+            0.0
+        } else {
+            message_body_height(&m.text, &m.code, inner)
+        };
+        let card_h = match doc.kind {
+            bridge::DocKind::Audio { voice: true } => {
+                let bar_h = if doc.duration.unwrap_or(0.0).max(0.0) > 0.0 {
+                    16.0
+                } else {
+                    4.0
+                };
+                small_height("0:00", 60.0).max(18.0).max(bar_h)
+            }
+            _ => {
+                let labels_h = measured_text_height(
+                    if doc.name.is_empty() { "File" } else { &doc.name },
+                    Vec::new(),
+                    inner,
+                    theme::font::MESSAGE,
+                    iced::Font::DEFAULT,
+                ) + 2.0 + small_height("0", inner);
+                30.0_f32.max(labels_h)
+            }
+        };
+        // Both document columns contain a zero-height caption placeholder and
+        // therefore retain their 6px spacing even when the caption is empty.
+        card_h + 6.0 + caption_h
+    } else if let Some((w, h)) = m.photo {
+        let media_h = if w == 0 || h == 0 {
+            small_height("Uploading…", inner) + 4.0 + 4.0
+        } else if m.photo_path.is_some() {
+            inner * (h as f32 / w as f32)
+        } else {
+            small_height("Loading image…", inner) + 48.0
+        };
+        // The photo caption column has the same always-present 6px spacing.
+        media_h + 6.0 + if m.text.is_empty() {
+            0.0
+        } else {
+            message_body_height(&m.text, &m.code, inner)
+        }
     } else {
         message_body_height(&m.text, &m.code, inner)
     };
-    let caption = if (m.photo.is_some() || m.doc.is_some()) && !m.text.is_empty() {
-        6.0
+
+    let mut content_h = body_h;
+    if let Some(name) = sender {
+        content_h += 4.0 + small_height(name, inner);
+    }
+    if let Some((label, snippet)) = quote {
+        let quote_h = 28.0_f32.max(
+            small_height(label, inner) + 1.0 + small_height(&snippet, 1_000_000.0),
+        );
+        content_h += 4.0 + quote_h;
+    }
+    let bubble_h = content_h + 2.0 * theme::layout::BUBBLE_PAD_Y;
+    let bubble_h = if m.reactions.is_empty() {
+        bubble_h
     } else {
         let chip_h = m.reactions.iter().fold(0.0_f32, |height, reaction| {
             let emoji_h = measured_text_height(
@@ -5533,6 +5674,67 @@ mod tests {
         let el = std::hint::black_box(messages_list(&state, 820.0, 610.0));
         let _ = el;
         assert_eq!(state.messages.len(), 300);
+    }
+
+    #[test]
+    fn virtual_row_heights_match_real_widget_layout() {
+        use crate::bridge::{DocKind, DocMeta, ReactionChip};
+        use iced::advanced::layout::Limits;
+        use iced::advanced::widget::Tree;
+
+        fn assert_matches(m: MsgRow) {
+            let (req_tx, _req_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut state = State::new(req_tx);
+            state.open_chat = Some(42);
+            state.messages = vec![m];
+            let expected = est_row_height(&state, &state.messages[0], 600.0);
+            let mut element = message_row(0, &state.messages[0], 600.0, &state);
+            let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(16.0),
+            ));
+            let limits = Limits::new(
+                iced::Size::new(0.0, 0.0),
+                iced::Size::new(600.0, 5_000.0),
+            );
+            let actual = element
+                .as_widget_mut()
+                .layout(&mut Tree::empty(), &renderer, &limits)
+                .size()
+                .height;
+            assert!(
+                (expected - actual).abs() < 0.01,
+                "estimated {expected}, laid out {actual} for {:?}",
+                state.messages[0]
+            );
+        }
+
+        assert_matches(MsgRow {
+            reactions: vec![ReactionChip {
+                emoji: "🎉".into(),
+                count: 3,
+                chosen: false,
+            }],
+            ..MsgRow::text(1, "short", 100, false)
+        });
+        assert_matches(MsgRow::text(2, String::new(), 100, false));
+        assert_matches(MsgRow {
+            doc: Some(DocMeta {
+                name: "voice.ogg".into(),
+                size: 100,
+                kind: DocKind::Audio { voice: true },
+                duration: Some(12.0),
+            }),
+            ..MsgRow::text(3, String::new(), 100, true)
+        });
+        assert_matches(MsgRow {
+            code: vec![CodeSpan {
+                start: 0,
+                end: 18,
+                block: Some("rust".into()),
+            }],
+            ..MsgRow::text(4, "fn main() {\n}\nmore", 100, false)
+        });
     }
 
     #[test]
