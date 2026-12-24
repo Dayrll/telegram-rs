@@ -573,6 +573,7 @@ mod tests {
         fs::write(dir.0.join("data/theme-mode"), "light").unwrap();
         fs::write(dir.0.join("last-chat"), "42").unwrap();
         fs::write(dir.0.join("notifications"), "off").unwrap();
+        fs::write(dir.0.join("emoji-recents"), "🎉\n👍").unwrap();
         let paths = AccountPaths::new(&dir.0, id);
         fs::create_dir_all(paths.directory()).unwrap();
         write_atomic(&legacy_transaction_path(&dir.0), format!("{id}\n").as_bytes()).unwrap();
@@ -637,9 +638,13 @@ mod tests {
         let dir = TestDir::new("crash-rollback");
         let id = AccountId(43);
         let paths = prepare_legacy_crash(&dir, id, 2);
-        fs::create_dir(dir.0.join("accounts/registry")).unwrap();
+        // The transaction and the account directory exist, but the registry
+        // path is a non-empty directory, so the final rename fails after the
+        // legacy files were moved and must be rolled back.
+        let registry_path = dir.0.join("accounts/registry");
+        fs::create_dir_all(registry_path.join("blocked")).unwrap();
 
-        assert!(AccountRegistry::load(&dir.0).is_err());
+        assert!(finish_legacy_migration(&dir.0, id).is_err());
         assert_eq!(fs::read_to_string(dir.0.join(".tg.session")).unwrap(), "session");
         assert_eq!(fs::read_to_string(dir.0.join("data/theme-mode")).unwrap(), "light");
         assert_eq!(fs::read_to_string(dir.0.join("last-chat")).unwrap(), "42");
@@ -648,7 +653,7 @@ mod tests {
         assert!(paths.directory().is_dir());
         assert!(legacy_transaction_path(&dir.0).exists());
 
-        fs::remove_dir(dir.0.join("accounts/registry")).unwrap();
+        fs::remove_dir_all(&registry_path).unwrap();
         assert_migrated(&dir, id, &paths);
     }
 }
