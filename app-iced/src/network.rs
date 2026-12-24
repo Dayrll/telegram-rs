@@ -1856,8 +1856,14 @@ async fn serve_demo(
                                 return;
                             }
                             if i == 3 {
+                                if running.load(Ordering::SeqCst) != gen {
+                                    return;
+                                }
                                 let _ = ui_tx2.send(UiMessage::QrScanConfirmed);
                             }
+                        }
+                        if running.load(Ordering::SeqCst) != gen {
+                            return;
                         }
                         running.store(0, Ordering::SeqCst);
                         let _ = ui_tx2.send(UiMessage::LoginOk {
@@ -1982,6 +1988,9 @@ async fn serve_login(
                     };
                     match tg.sign_in(t, &code).await {
                         Ok(Ok(())) => {
+                            // Phone/2FA authentication wins over any detached
+                            // QR poller still completing an older request.
+                            qr_cancel.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             let _ = ui_tx.send(UiMessage::LoginOk {
                                 name: String::new(),
                             });
@@ -2014,6 +2023,9 @@ async fn serve_login(
                     let Some(t) = password.take() else { continue };
                     match tg.check_password(t, &pwd).await {
                         Ok(Ok(())) => {
+                            // Phone/2FA authentication wins over any detached
+                            // QR poller still completing an older request.
+                            qr_cancel.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             let _ = ui_tx.send(UiMessage::LoginOk {
                                 name: String::new(),
                             });
@@ -2108,6 +2120,9 @@ fn start_qr_login(
                     None => import_login_token(&client, bytes.clone()).await,
                 },
             };
+            if cancel.load(Ordering::SeqCst) != gen {
+                return;
+            }
             match res {
                 Ok(tl::enums::auth::LoginToken::Token(tok)) => {
                     consecutive_errors = 0;
@@ -2131,6 +2146,9 @@ fn start_qr_login(
                                     dir.join(format!("login-qr-{}.png", short_hash(&tok.token)));
                                 match std::fs::write(&path, bytes) {
                                     Ok(()) => {
+                                        if cancel.load(Ordering::SeqCst) != gen {
+                                            return;
+                                        }
                                         let _ = ui_tx.send(UiMessage::QrCodeReady {
                                             path: path.to_string_lossy().into_owned(),
                                         });
@@ -2143,6 +2161,9 @@ fn start_qr_login(
                                         last_png = Some(path);
                                     }
                                     Err(e) => {
+                                        if cancel.load(Ordering::SeqCst) != gen {
+                                            return;
+                                        }
                                         let _ = ui_tx.send(UiMessage::QrLoginFailed {
                                             error: format!("Could not save the QR code: {e}"),
                                         });
@@ -2151,6 +2172,9 @@ fn start_qr_login(
                                 }
                             }
                             Err(e) => {
+                                if cancel.load(Ordering::SeqCst) != gen {
+                                    return;
+                                }
                                 let _ = ui_tx.send(UiMessage::QrLoginFailed {
                                     error: format!("Could not render the QR code: {e}"),
                                 });
@@ -2182,6 +2206,9 @@ fn start_qr_login(
                     // otherwise the chat list comes back empty and a relaunch
                     // shows the QR again.
                     session.set_home_dc_id(mig.dc_id).await;
+                    if cancel.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     eprintln!(
                         "[telegram-rs] qr: server asked to migrate login to DC {} \
                          (token {}), now importing there",
@@ -2190,6 +2217,9 @@ fn start_qr_login(
                     );
                 }
                 Ok(tl::enums::auth::LoginToken::Success(success_res)) => {
+                    if cancel.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     let name = authorization_user_name(&success_res.authorization);
                     eprintln!("[telegram-rs] qr: SUCCESS — finalizing login (self: {name})");
                     let _ = ui_tx.send(UiMessage::LoginOk { name });
@@ -2213,10 +2243,16 @@ fn start_qr_login(
                     backoff = (backoff * 2).min(QR_POLL_MAX_BACKOFF);
                     eprintln!("[telegram-rs] qr sign-in poll failed, backing off: {e}");
                     tokio::time::sleep(backoff).await;
+                    if cancel.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     continue;
                 }
             }
             tokio::time::sleep(QR_POLL_INTERVAL).await;
+            if cancel.load(Ordering::SeqCst) != gen {
+                return;
+            }
         }
     });
 }
