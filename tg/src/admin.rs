@@ -80,17 +80,29 @@ fn banned_rights(until_date: i32) -> tl::enums::ChatBannedRights {
     })
 }
 
-/// Wraps a bare user id into an `InputUser`, resolving it through the session
-/// first so the request carries the cached access hash (same sequence as
-/// `Telegram::kick_participant`).
-fn input_user(user_id: i64) -> tl::enums::InputUser {
-    tl::enums::InputUser::User(tl::types::InputUser {
-        user_id,
-        access_hash: PeerAuth::default().hash(),
-    })
+fn input_user(user: &PeerRef) -> Result<tl::enums::InputUser> {
+    Ok(tl::enums::InputUser::User(tl::types::InputUser {
+        user_id: user.id.bare_id().context("invalid user ID")?,
+        access_hash: user.auth.hash(),
+    }))
 }
 
 impl Telegram {
+    async fn resolve_user(&self, user_id: i64) -> Result<PeerRef> {
+        let unresolved = PeerRef {
+            id: PeerId::user(user_id).context("invalid user ID")?,
+            auth: PeerAuth::default(),
+        };
+        let grammers_client::peer::Peer::User(user) = self
+            .client()
+            .resolve_peer(unresolved)
+            .await
+            .context("resolving user")?
+        else {
+            anyhow::bail!("resolved peer is not a user");
+        };
+        user.to_ref().await.context("resolved user has no access hash")
+    }
     /// Grants every admin right to `user_id` (`channels.editAdmin`, all
     /// flags set). Channels/supergroups only.
     pub async fn promote_admin(&self, channel: &PeerRef, user_id: i64) -> Result<()> {
@@ -98,7 +110,7 @@ impl Telegram {
             .client()
             .invoke(&tl::functions::channels::EditAdmin {
                 channel: (*channel).into(),
-                user_id: input_user(user_id),
+                user_id: input_user(&self.resolve_user(user_id).await?)?,
                 admin_rights: admin_rights(true),
                 rank: Some(String::new()),
             })
@@ -115,7 +127,7 @@ impl Telegram {
             .client()
             .invoke(&tl::functions::channels::EditAdmin {
                 channel: (*channel).into(),
-                user_id: input_user(user_id),
+                user_id: input_user(&self.resolve_user(user_id).await?)?,
                 admin_rights: admin_rights(false),
                 rank: Some(String::new()),
             })
@@ -149,11 +161,7 @@ impl Telegram {
         let until_date = if kick_only { now } else { 0 };
         // Mirror `kick_participant`: a PeerRef with the ambient authority
         // converts to InputPeer/InputUser carrying the session-cached hash.
-        let user = PeerRef {
-            id: PeerId::user(user_id).context("invalid user ID")?,
-            auth: PeerAuth::default(),
-        };
-        let _ = self.client().resolve_peer(user).await;
+        let user = self.resolve_user(user_id).await?;
         let res = self
             .client()
             .invoke(&tl::functions::channels::EditBanned {
