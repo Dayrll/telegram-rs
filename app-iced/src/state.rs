@@ -67,7 +67,7 @@ pub fn preview_text(
     String::new()
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -300,6 +300,8 @@ pub struct State {
     pub req_tx: tokio::sync::mpsc::UnboundedSender<Request>,
 
     pub dialogs: Vec<ChatRow>,
+    /// Live server messages already folded into non-open dialog badges.
+    seen_live_messages: HashSet<(i64, i32)>,
     pub messages: Vec<MsgRow>,
     pub open_chat: Option<i64>,
     pub chat_title: String,
@@ -601,6 +603,7 @@ impl State {
         Self {
             req_tx,
             dialogs: Vec::new(),
+            seen_live_messages: HashSet::new(),
             messages: Vec::new(),
             open_chat: None,
             chat_title: String::new(),
@@ -1062,15 +1065,24 @@ impl State {
                     self.invalidate_layout();
                     return;
                 }
-                // Otherwise: update the list row (preview + unread only for
-                // incoming messages).
+                // Otherwise: update the list row once per server message. Live
+                // retries must not double-count unread badges, and a delayed
+                // older event must not move the dialog preview backwards.
+                if id > 0 && !self.seen_live_messages.insert((chat_id, id)) {
+                    return;
+                }
                 if let Some(row) = self.dialogs.iter_mut().find(|r| r.id == chat_id) {
-                    row.subtitle = preview_text(&text, &photo, &doc, &sticker);
-                    row.date = date;
+                    let newest = date >= row.date;
+                    if newest {
+                        row.subtitle = preview_text(&text, &photo, &doc, &sticker);
+                        row.date = date;
+                    }
                     if !out {
                         row.unread += 1;
                     }
-                    self.refresh_dialog_short(chat_id);
+                    if newest {
+                        self.refresh_dialog_short(chat_id);
+                    }
                 }
             }
             UiMessage::MessageEdited {
@@ -2576,6 +2588,7 @@ impl State {
         // Conversations.
         self.dialogs.clear();
         self.dialog_short.clear();
+        self.seen_live_messages.clear();
         self.messages.clear();
         self.open_chat = None;
         self.chat_title.clear();
@@ -3748,6 +3761,44 @@ mod tests {
             count: 1,
         });
         assert_eq!(state.dialogs[0].unread, 1);
+    }
+
+    #[test]
+    fn non_open_dialog_updates_are_idempotent_and_monotonic() {
+        let (mut state, _) = demo_state();
+        state.open_chat = None;
+        state.dialogs = vec![ChatRow {
+            id: 7,
+            title: "Other".into(),
+            subtitle: "newest".into(),
+            date: 400,
+            unread: 1,
+            avatar_path: None,
+        }];
+        let event = UiMessage::NewMessage {
+            chat_id: 7,
+            id: 9,
+            text: "older".into(),
+            code: vec![],
+            date: 300,
+            out: false,
+            photo: None,
+            doc: None,
+            sticker: None,
+            reply_to: None,
+            reply_to_top: None,
+            forwarded_from: None,
+            sender_name: None,
+            sender_id: None,
+            reactions: vec![],
+            random_id: None,
+            upload_token: None,
+        };
+        state.on_message(event.clone());
+        state.on_message(event);
+        assert_eq!(state.dialogs[0].unread, 2);
+        assert_eq!(state.dialogs[0].subtitle, "newest");
+        assert_eq!(state.dialogs[0].date, 400);
     }
 
     #[test]
