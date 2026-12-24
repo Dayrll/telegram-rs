@@ -4747,13 +4747,14 @@ pub fn messages_list(state: &State, pane_w: f32, view_h: f32) -> Element<'_> {
     };
     for i in start..end {
         let m = &state.messages[i];
-        if i > 0 {
+        // `top_pad` already ends at this row's top and therefore includes the
+        // gap before a sliced first row. Only materialize gaps inside the slice.
+        if i > start {
             cols = cols.push(
-                iced::widget::Space::new().height(gap_between(prev_out.unwrap_or(m.out), m.out)),
+                iced::widget::Space::new().height(gap_between(out_at(i - 1), m.out)),
             );
         }
         cols = cols.push(message_row(i, m, pane_w, state));
-        prev_out = Some(m.out);
     }
 
     // Reaction strip as a floating overlay first (it replaces the context
