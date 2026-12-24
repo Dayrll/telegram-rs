@@ -2739,7 +2739,7 @@ async fn serve(
     let session = tg.session().clone();
 
     // Latest search request + when it was last actually run (throttle).
-    let mut last_search: Option<(Option<i64>, String, std::time::Instant)> = None;
+    let mut last_search: Option<(Option<i64>, String, u64, std::time::Instant)> = None;
 
     let started = std::time::Instant::now();
     let grace = std::time::Duration::from_secs(10);
@@ -2779,16 +2779,21 @@ async fn serve(
             }
             handle_request(&tg, ui_tx, req, peers, &downloads, &mut self_id).await;
         }
-        // Run throttled searches: re-running the same query within the window
-        // is skipped (typing floods → one MTProto round-trip per pause).
+        // Run throttled searches: a duplicate delivery of the same request is
+        // skipped, but a newer request id always receives its own results.
         for (mode, query, request_id) in &searches {
-            let throttled = last_search
-                .as_ref()
-                .is_some_and(|(m, q, t)| m == mode && q == query && t.elapsed() < SEARCH_THROTTLE);
+            let throttled = last_search.as_ref().is_some_and(|(m, q, r, t)| {
+                m == mode && q == query && r == request_id && t.elapsed() < SEARCH_THROTTLE
+            });
             if throttled {
                 continue;
             }
-            last_search = Some((*mode, query.clone(), std::time::Instant::now()));
+            last_search = Some((
+                *mode,
+                query.clone(),
+                *request_id,
+                std::time::Instant::now(),
+            ));
             handle_request(
                 &tg,
                 ui_tx,
