@@ -375,6 +375,8 @@ pub struct State {
     /// Monotonic token source for optimistic media sends (ties upload
     /// progress events back to their row).
     next_media_token: u64,
+    next_request_id: u64,
+    search_request_id: Option<u64>,
 
     /// Shared tray flags (open/quit) polled by the shell.
     pub tray_actions: Arc<crate::tray::TrayActions>,
@@ -629,6 +631,8 @@ impl State {
             voice_sim_started: None,
             voice_paused_path: None,
             next_media_token: 1,
+            next_request_id: 0,
+            search_request_id: None,
             tray_actions: Arc::new(crate::tray::TrayActions::default()),
             login_step: LoginStep::Phone,
             login_input: String::new(),
@@ -1305,7 +1309,12 @@ impl State {
                 }
                 self.invalidate_layout();
             }
-            UiMessage::SearchResults { id, query, hits } => {
+            UiMessage::SearchResults {
+                id,
+                query,
+                request_id,
+                hits,
+            } => {
                 // Guard races: only the active request may change results or
                 // clear the pending indicator. Compare normalized queries so
                 // leading/trailing whitespace doesn't reject a valid reply.
@@ -1314,7 +1323,10 @@ impl State {
                     (Some(SearchMode::InChat), Some(chat_id)) => self.open_chat == Some(chat_id),
                     _ => false,
                 };
-                if mode_matches && self.search_query.trim() == query.trim() {
+                if mode_matches
+                    && self.search_request_id == Some(request_id)
+                    && self.search_query.trim() == query.trim()
+                {
                     self.search_pending = false;
                     self.search_hits = hits;
                 }
@@ -1495,9 +1507,25 @@ impl State {
                     );
                 }
             }
-            UiMessage::Error(error) => {
+            UiMessage::Error {
+                error,
+                chat_id,
+                request_id,
+            } => {
                 self.connecting = false;
-                self.loading = false;
+                if let Some(request_id) = request_id {
+                    if self.search_request_id != Some(request_id) {
+                        return;
+                    }
+                    self.search_pending = false;
+                    self.search_request_id = None;
+                }
+                if let Some(chat_id) = chat_id {
+                    if self.open_chat != Some(chat_id) {
+                        return;
+                    }
+                    self.loading = false;
+                }
                 if !self.authenticated {
                     self.login_error = true;
                 }
@@ -2769,6 +2797,7 @@ impl State {
         self.search_query.clear();
         self.search_hits.clear();
         self.search_pending = false;
+        self.search_request_id = None;
         self.pending_jump_id = None;
         self.scroll_target = None;
         // Settings panel (profile/sessions inputs).
@@ -3105,6 +3134,7 @@ impl State {
         self.voice_sim_started = None;
         self.open_chat = Some(id);
         if self.search_mode == Some(SearchMode::InChat) {
+            self.search_request_id = None;
             self.search_pending = false;
         }
         self.messages.clear();
@@ -3201,6 +3231,7 @@ impl State {
         self.search_mode = Some(mode);
         self.search_hits.clear();
         self.search_pending = false;
+        self.search_request_id = None;
     }
 
     /// Closes the search UI (Escape, ✕, or after jumping to a result).
@@ -3209,6 +3240,7 @@ impl State {
         self.search_query.clear();
         self.search_hits.clear();
         self.search_pending = false;
+        self.search_request_id = None;
     }
 
     /// The search field changed: update the query and re-run (the network
@@ -3219,6 +3251,7 @@ impl State {
         if query.is_empty() {
             self.search_hits.clear();
             self.search_pending = false;
+            self.search_request_id = None;
             return;
         }
         let id = match self.search_mode {
@@ -3226,8 +3259,15 @@ impl State {
             Some(SearchMode::InChat) => self.open_chat,
             None => return,
         };
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let request_id = self.next_request_id;
+        self.search_request_id = Some(request_id);
         self.search_pending = true;
-        let _ = self.req_tx.send(Request::Search { id, query });
+        let _ = self.req_tx.send(Request::Search {
+            id,
+            query,
+            request_id,
+        });
     }
 
     /// A result was clicked: jump to the message, or open its chat.
@@ -4326,6 +4366,7 @@ mod tests {
         state.open_search(SearchMode::InChat);
         assert!(state.search_open());
         state.search_changed("  weekend  ".into());
+        let request_id = state.search_request_id.unwrap();
 
         let reqs = drain(&mut req_rx);
         assert!(matches!(
@@ -4337,6 +4378,7 @@ mod tests {
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "weekend".into(),
+            request_id,
             hits: vec![SearchHit {
                 chat_id: 42,
                 chat_title: "Camille".into(),
@@ -4352,10 +4394,13 @@ mod tests {
         let (mut state, _) = demo_state();
         state.open_search(SearchMode::InChat);
         state.search_changed("first".into());
+        let first = state.search_request_id.unwrap();
         state.search_changed("second".into());
+        let second = state.search_request_id.unwrap();
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "first".into(),
+            request_id: first,
             hits: vec![SearchHit {
                 chat_id: 42,
                 chat_title: "Chat".into(),
@@ -4367,6 +4412,7 @@ mod tests {
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "second".into(),
+            request_id: second,
             hits: vec![],
         });
         assert!(!state.search_pending);
@@ -4385,6 +4431,7 @@ mod tests {
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "foo".into(),
+            request_id: 0,
             hits: vec![],
         });
         assert!(state.search_hits.is_empty());
@@ -4398,9 +4445,11 @@ mod tests {
 
         state.open_search(SearchMode::InChat);
         state.search_changed("incoming".into());
+        let request_id = state.search_request_id.unwrap();
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "incoming".into(),
+            request_id,
             hits: vec![SearchHit {
                 chat_id: 42,
                 chat_title: "Camille".into(),
@@ -4418,9 +4467,11 @@ mod tests {
         let (mut state, mut req_rx) = demo_state();
         state.open_search(SearchMode::Global);
         state.search_changed("ping".into());
+        let request_id = state.search_request_id.unwrap();
         state.on_message(UiMessage::SearchResults {
             id: None,
             query: "ping".into(),
+            request_id,
             hits: vec![SearchHit {
                 chat_id: 7,
                 chat_title: "Autre".into(),
@@ -4439,9 +4490,11 @@ mod tests {
         let (mut state, _) = demo_state();
         state.open_search(SearchMode::Global);
         state.search_changed("ping".into());
+        let request_id = state.search_request_id.unwrap();
         state.on_message(UiMessage::SearchResults {
             id: None,
             query: "ping".into(),
+            request_id,
             hits: vec![SearchHit {
                 chat_id: 7,
                 chat_title: "Other".into(),
@@ -4476,7 +4529,11 @@ mod tests {
         state.authenticated = false;
         state.on_message(UiMessage::Connecting);
         assert!(state.connecting);
-        state.on_message(UiMessage::Error("connect failed".into()));
+        state.on_message(UiMessage::Error {
+            error: "connect failed".into(),
+            chat_id: None,
+            request_id: None,
+        });
         assert!(!state.connecting);
         state.on_message(UiMessage::Connecting);
         state.on_message(UiMessage::Dialogs(vec![]));
@@ -4484,6 +4541,39 @@ mod tests {
         state.on_message(UiMessage::Connecting);
         state.on_message(UiMessage::LoginOk { name: "Me".into() });
         assert!(!state.connecting);
+    }
+
+    #[test]
+    fn scoped_errors_do_not_finish_other_requests() {
+        let (mut state, _) = demo_state();
+        state.loading = true;
+        state.status = "unchanged".into();
+        state.on_message(UiMessage::Error {
+            error: "wrong chat".into(),
+            chat_id: Some(7),
+            request_id: None,
+        });
+        assert!(state.loading);
+        assert_eq!(state.status, "unchanged");
+        state.on_message(UiMessage::Error {
+            error: "history failed".into(),
+            chat_id: Some(42),
+            request_id: None,
+        });
+        assert!(!state.loading);
+        assert_eq!(state.status, "history failed");
+
+        state.open_search(SearchMode::InChat);
+        state.search_changed("first".into());
+        let first = state.search_request_id.unwrap();
+        state.search_changed("second".into());
+        state.on_message(UiMessage::Error {
+            error: "stale search".into(),
+            chat_id: Some(42),
+            request_id: Some(first),
+        });
+        assert!(state.search_pending);
+        assert_eq!(state.status, "history failed");
     }
 
     #[test]

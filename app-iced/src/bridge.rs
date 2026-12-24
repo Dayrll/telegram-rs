@@ -360,7 +360,12 @@ pub enum Request {
     GetStickerSets,
     /// Searches messages (`id: None` = global, `Some` = that chat). The
     /// network layer throttles re-runs so typing doesn't flood MTProto.
-    Search { id: Option<i64>, query: String },
+    /// `request_id` distinguishes successive queries with identical text.
+    Search {
+        id: Option<i64>,
+        query: String,
+        request_id: u64,
+    },
     /// Login step 1: request the SMS/call verification code for a phone.
     LoginPhone { phone: String },
     /// Login step 2: submit the received code.
@@ -504,11 +509,12 @@ pub enum UiMessage {
     },
     /// The installed sticker packs arrived (picker panel data).
     StickerSets(Vec<StickerSetBridge>),
-    /// Search results for `query`; `id` mirrors the `Request::Search` that
-    /// produced them (`id: None` = global results).
+    /// Search results for `query`; `id` and `request_id` mirror the
+    /// `Request::Search` that produced them (`id: None` = global results).
     SearchResults {
         id: Option<i64>,
         query: String,
+        request_id: u64,
         hits: Vec<SearchHit>,
     },
     /// Progress of an optimistic media upload (token = the request's token,
@@ -590,8 +596,13 @@ pub enum UiMessage {
     /// A forum topic was created server-side; the refreshed topic list was
     /// sent right before it (`Topics`).
     TopicCreated { chat_id: i64, topic: TopicRow },
-    /// Error to display (status).
-    Error(String),
+    /// Error to display (status). Chat- and request-scoped failures are
+    /// ignored after their conversation/request is no longer active.
+    Error {
+        error: String,
+        chat_id: Option<i64>,
+        request_id: Option<u64>,
+    },
     /// A privacy key's current policy was fetched (`account.getPrivacy`).
     Privacy {
         key: tg::privacy::PrivacyKey,
