@@ -3014,7 +3014,11 @@ async fn serve(
         {
             dispatch(update);
         }
-        while let Ok(update) = updates.try_recv() {
+        // UpdateStream exposes no non-blocking drain; a buffered item still
+        // polls ready, so a 1 ms budget only costs the empty-queue exit.
+        while let Ok(Ok(update)) =
+            tokio::time::timeout(std::time::Duration::from_millis(1), updates.next()).await
+        {
             dispatch(update);
         }
     }
