@@ -2950,6 +2950,7 @@ impl State {
         self.voice_sim_started = None;
         self.open_chat = Some(id);
         self.messages.clear();
+        self.typing = false;
         self.loading = true;
         self.chat_title.clear();
         self.editing = None;
@@ -2995,6 +2996,7 @@ impl State {
         self.open_chat = None;
         self.composer.clear();
         self.messages.clear();
+        self.typing = false;
         self.editing = None;
         self.context_menu = None;
         self.react_row = None;
@@ -4140,7 +4142,9 @@ mod tests {
     #[test]
     fn opening_a_chat_clears_messages_and_is_loading() {
         let (mut state, mut req_rx) = demo_state();
+        state.typing = true;
         state.open_chat(7);
+        assert!(!state.typing, "typing belongs to the previous chat");
         // The good, so a regression like "click a chat → stuck on 'No
         // messages yet'" is caught: the chat is flagged as loading.
         assert_eq!(state.open_chat, Some(7));
