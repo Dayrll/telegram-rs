@@ -4,6 +4,7 @@
 //! reused.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +19,7 @@ use grammers_session::updates::UpdatesLike;
 use grammers_session::Session;
 use tg::auth::{export_login_token, import_login_token, import_login_token_in_dc};
 use tg::client::{code_entities_of, Telegram};
-use tg::session::{load_or_new, FileSession};
+use tg::session::{load_secure, save_secure, FileSession};
 use tokio::sync::mpsc;
 
 use crate::bridge::{
@@ -30,6 +31,7 @@ use crate::qr_png::{login_payload, qr_png_bytes};
 
 const ENV_FILE: &str = ".env";
 const SESSION_FILE: &str = ".tg.session";
+const SESSION_ACCOUNT_ID: &str = "legacy";
 const MESSAGE_LIMIT: usize = 200;
 /// Cap on search results returned per query.
 const SEARCH_LIMIT: usize = 30;
@@ -164,7 +166,7 @@ pub fn cache_bytes_on_disk() -> u64 {
 /// `last-chat` marker live one level up (data dir root) and are never
 /// touched; only the known media subfolders are removed.
 fn clear_cache_dirs() {
-    for name in ["avatars", "media", "stickers", "thumbs", "demo"] {
+    for name in ["avatars", "media", "stickers", "thumbs", "demo", "paste"] {
         let _ = std::fs::remove_dir_all(cache_dir().join(name));
     }
 }
@@ -249,7 +251,6 @@ pub fn api_hash(env: &HashMap<String, String>) -> Option<String> {
 pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> UnboundedSender<Request> {
     let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiMessage>();
     let (req_tx, mut req_rx) = mpsc::unbounded_channel::<Request>();
-    let net_tx = req_tx.clone();
     {
         let mut guard = UI_RX.lock().expect("UI_RX lock");
         *guard = Some(ui_rx);
@@ -266,10 +267,19 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
             rt.block_on(async move {
                 if demo {
                     serve_demo(&ui_tx, &mut req_rx, big).await;
-                    std::future::pending::<()>().await;
+                    return;
                 }
                 let session_path = session_path();
-                let session = Arc::new(load_or_new(&session_path));
+                let session = Arc::new(match load_secure(&session_path, SESSION_ACCOUNT_ID) {
+                    Ok(Some(session)) => session,
+                    Ok(None) => FileSession::new(),
+                    Err(error) => {
+                        let _ = ui_tx.send(UiMessage::Error(format!(
+                            "Could not load the encrypted session: {error}"
+                        )));
+                        return;
+                    }
+                });
                 let env = load_env(&env_path());
                 let api_id = api_id(&env).expect("API_ID");
                 let api_hash = api_hash(&env);
@@ -277,7 +287,6 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                     Ok(tg) => tg,
                     Err(e) => {
                         let _ = ui_tx.send(UiMessage::Error(format!("Could not connect: {e}")));
-                        std::future::pending::<()>().await;
                         return;
                     }
                 };
@@ -296,7 +305,13 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                         qr_cancel,
                     )
                     .await;
-                    let _ = tg::session::save(&session, &session_path);
+                    if let Err(error) = save_secure(&session, &session_path, SESSION_ACCOUNT_ID) {
+                        let _ = ui_tx.send(UiMessage::Error(format!(
+                            "Could not save the encrypted session: {error}"
+                        )));
+                        tg.shutdown().await;
+                        return;
+                    }
                 }
 
                 // Login is done (or a valid session was loaded): flip the UI
@@ -305,34 +320,17 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                 let _ = ui_tx.send(UiMessage::Connecting);
                 let _ = tg.client().get_me().await;
                 let updates_rx = tg.take_updates();
-                let tg = Arc::new(tg);
 
                 let mut peers: HashMap<i64, (String, PeerRef)> = HashMap::new();
                 match refresh_dialogs(&tg, &ui_tx, &mut peers).await {
                     Ok(()) => {
-                        // Warm the avatar cache in the background.
-                        let net_tx = net_tx.clone();
-                        let ui_tx2 = ui_tx.clone();
-                        let peers2 = peers.clone();
-                        tokio::task::spawn(async move {
-                            for id in peers2.keys() {
-                                let _ = net_tx.send(Request::DownloadAvatar { chat_id: *id });
-                            }
-                            // Populate any already-downloaded avatars immediately.
-                            for (id, path) in avatar_files() {
-                                let _ = ui_tx2.send(UiMessage::AvatarReady {
-                                    chat_id: id,
-                                    path: Some(path),
-                                });
-                            }
-                        });
                         serve(tg, updates_rx, &ui_tx, &mut req_rx, &mut peers, &notify).await;
                     }
                     Err(e) => {
                         let _ = ui_tx.send(UiMessage::Error(format!("Could not load chats: {e}")));
+                        tg.shutdown().await;
                     }
                 }
-                std::future::pending::<()>().await;
             });
         })
         .expect("spawn network thread");
@@ -1209,9 +1207,6 @@ async fn serve_demo(
     // Next time an incoming message is delivered; typing starts 3 s earlier.
     let mut next_incoming = std::time::Instant::now() + std::time::Duration::from_secs(4);
     let mut typing_sent = false;
-    // Set once `Request::LogOut` is handled: stops the simulated peer
-    // activity so nothing keeps arriving while the UI shows sign-in.
-    let mut logged_out = false;
     // Previous demo QR PNG (unique name per token — the UI caches decoded
     // images by path); removed once the replacement is on screen.
     let mut demo_qr_last: Option<std::path::PathBuf> = None;
@@ -1809,11 +1804,12 @@ async fn serve_demo(
                     });
                 }
                 Request::LogOut => {
-                    // Same local cleanup as the real path, minus the server
-                    // call (the demo has no session to tear down).
+                    // Invalidate the delayed QR task before the final UI event.
+                    demo_qr_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     purge_session_file();
-                    logged_out = true;
-                    let _ = ui_tx.send(UiMessage::LoggedOut);
+                    clear_cache_dirs();
+                    let _ = ui_tx.send(UiMessage::LoggedOut { server_error: None });
+                    return;
                 }
                 Request::QrLoginStart => {
                     // Pseudo-token derived from the current time: every Start
@@ -1877,7 +1873,7 @@ async fn serve_demo(
             }
         }
         // Simulated peer activity in Camille's chat: typing burst → message.
-        if !logged_out {
+        {
             let now_inst = std::time::Instant::now();
             let typing_on = now_inst + std::time::Duration::from_secs(3) >= next_incoming
                 && now_inst < next_incoming;
@@ -2266,6 +2262,7 @@ struct Downloads {
     sticker_refs: Mutex<HashMap<i64, (i64, Vec<u8>)>>,
     /// On-disk picker thumbnails: `doc_id -> path`.
     thumbs: Mutex<HashMap<i64, String>>,
+    tasks: Mutex<tokio::task::JoinSet<()>>,
     sem: Arc<Semaphore>,
     /// Picker thumbnails use their own small budget so user-initiated
     /// sticker loads never queue behind the startup media backlog
@@ -2282,9 +2279,23 @@ impl Downloads {
             stickers: Mutex::new(HashMap::new()),
             sticker_refs: Mutex::new(HashMap::new()),
             thumbs: Mutex::new(HashMap::new()),
+            tasks: Mutex::new(tokio::task::JoinSet::new()),
             sem: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
             thumb_sem: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
         }
+    }
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        self.tasks.lock().unwrap().spawn(task);
+    }
+
+    async fn shutdown(&self) {
+        let mut tasks = std::mem::replace(
+            &mut *self.tasks.lock().unwrap(),
+            tokio::task::JoinSet::new(),
+        );
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
     }
 
     fn path(&self, chat_id: i64, msg_id: i32) -> Option<String> {
@@ -2490,7 +2501,7 @@ async fn refresh_dialogs(
 /// them one-by-one in this loop made a click on a chat take up to a minute
 /// (every avatar of the dialog list downloaded first).
 async fn serve(
-    tg: Arc<Telegram>,
+    tg: Telegram,
     updates_rx: tokio::sync::mpsc::Receiver<UpdatesLike>,
     ui_tx: &mpsc::UnboundedSender<UiMessage>,
     req_rx: &mut mpsc::UnboundedReceiver<Request>,
@@ -2508,11 +2519,29 @@ async fn serve(
         Ok(updates) => updates,
         Err(error) => {
             eprintln!("failed to initialize updates: {error}");
+            tg.shutdown().await;
             return;
         }
     };
 
+    let tg = Arc::new(tg);
     let downloads = Arc::new(Downloads::new());
+    for (chat_id, (_, peer_ref)) in peers.iter() {
+        spawn_avatar(
+            tg.clone(),
+            ui_tx.clone(),
+            downloads.clone(),
+            *chat_id,
+            *peer_ref,
+        );
+    }
+    for (chat_id, path) in avatar_files() {
+        let _ = ui_tx.send(UiMessage::AvatarReady {
+            chat_id,
+            path: Some(path),
+        });
+    }
+    let notifications_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
     let refresh = std::time::Duration::from_secs(15);
     let mut last_refresh = std::time::Instant::now();
@@ -2532,7 +2561,8 @@ async fn serve(
     let started = std::time::Instant::now();
     let grace = std::time::Duration::from_secs(10);
 
-    loop {
+    let server_error;
+    'session: loop {
         let pending_in: Vec<Request> = std::iter::from_fn(|| req_rx.try_recv().ok()).collect();
 
         // Coalesce Search requests (the UI sends one per keystroke): keep the
@@ -2551,6 +2581,11 @@ async fn serve(
         }
         prioritize(&mut pending);
         for req in pending {
+            if matches!(&req, Request::LogOut) {
+                notifications_active.store(false, std::sync::atomic::Ordering::SeqCst);
+                server_error = tg.log_out().await.err().map(|error| error.to_string());
+                break 'session;
+            }
             if let Request::OpenChat { id } = req {
                 open_id = Some(id);
                 open_sig = None;
@@ -2634,7 +2669,7 @@ async fn serve(
 
         if last_save.elapsed() >= save_every {
             last_save = std::time::Instant::now();
-            if let Err(e) = tg::session::save(&session, &session_path()) {
+            if let Err(e) = save_secure(&session, &session_path(), SESSION_ACCOUNT_ID) {
                 eprintln!("session save failed: {e}");
             }
         }
@@ -2655,11 +2690,12 @@ async fn serve(
                                 .get(&cid)
                                 .map(|(t, _)| t.clone())
                                 .unwrap_or_else(|| "Message".to_string());
-                            notify_new_message(
+                            notify_new_message_guarded(
                                 open_id,
                                 cid,
                                 &title,
                                 &crate::state::preview_text(msg.text(), &None, &None, &None),
+                                notifications_active.clone(),
                             );
                         }
                     }
@@ -2668,6 +2704,13 @@ async fn serve(
             }
         }
     }
+
+    // No transfer, upload, periodic save or update may outlive local logout.
+    downloads.shutdown().await;
+    tg.shutdown().await;
+    purge_session_file();
+    clear_cache_dirs();
+    let _ = ui_tx.send(UiMessage::LoggedOut { server_error });
 }
 
 fn handle_update(
@@ -3075,6 +3118,7 @@ async fn handle_request(
                 token,
             ),
             None => {
+                cleanup_clipboard_temp(std::path::Path::new(&path));
                 let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
             }
         },
@@ -3259,16 +3303,8 @@ async fn handle_request(
                 bytes: cache_bytes_on_disk(),
             });
         }
-        Request::LogOut => {
-            // Best-effort server-side logout; the local session is dropped
-            // either way so the next launch starts from the sign-in screen.
-            let _ = tg.log_out().await;
-            purge_session_file();
-            // NOTE(limitation): the running MTProto connection stays alive
-            // until the next app launch (no runtime re-init yet); pushes may
-            // still arrive while the UI shows the sign-in screen.
-            let _ = ui_tx.send(UiMessage::LoggedOut);
-        }
+        // Logout is intercepted by `serve` so it can stop tasks and the runner.
+        Request::LogOut => {}
         Request::Search { id, query } => {
             if query.is_empty() {
                 // Nothing typed: clear the results instead of listing "all".
@@ -3689,7 +3725,8 @@ fn spawn_avatar(
     chat_id: i64,
     peer_ref: PeerRef,
 ) {
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .sem
             .clone()
@@ -3723,7 +3760,8 @@ fn spawn_photo(
     {
         return;
     }
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .sem
             .clone()
@@ -3747,6 +3785,24 @@ fn spawn_photo(
     });
 }
 
+fn is_clipboard_temp_at(cache: &Path, path: &Path) -> bool {
+    path.parent() == Some(cache.join("paste").as_path())
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("paste-"))
+}
+
+fn cleanup_clipboard_temp(path: &Path) {
+    if is_clipboard_temp_at(&cache_dir(), path) {
+        if let Err(error) = std::fs::remove_file(path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("could not remove clipboard upload {}: {error}", path.display());
+            }
+        }
+    }
+}
+
 /// Spawns a background media upload + send, reporting progress to the UI
 /// through the shared semaphore (uploads count as transfers like downloads).
 #[allow(clippy::too_many_arguments)]
@@ -3761,43 +3817,30 @@ fn spawn_upload(
     reply_to: Option<i32>,
     token: u64,
 ) {
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .sem
             .clone()
             .acquire_owned()
             .await
             .expect("download semaphore");
-        // Progress callbacks hop through a std channel drained by a tiny
-        // forwarder task: the upload callback is sync (`FnMut`) and must not
-        // block on the async UI channel.
-        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
-        let forwarder = tokio::spawn({
-            let ui_tx = ui_tx.clone();
-            async move {
-                while let Some(p) = progress_rx.recv().await {
-                    let _ = ui_tx.send(UiMessage::UploadProgress {
-                        chat_id,
-                        token,
-                        progress: p,
-                    });
-                }
-            }
-        });
-        let result = {
-            let progress_tx = progress_tx.clone();
-            tg.send_media(&peer_ref, &path, &caption, reply_to, move |sent, total| {
-                let p = if total > 0 {
+        let progress_ui = ui_tx.clone();
+        let result = tg
+            .send_media(&peer_ref, &path, &caption, reply_to, move |sent, total| {
+                let progress = if total > 0 {
                     sent as f32 / total as f32
                 } else {
                     1.0
                 };
-                let _ = progress_tx.send(p.clamp(0.0, 1.0));
+                let _ = progress_ui.send(UiMessage::UploadProgress {
+                    chat_id,
+                    token,
+                    progress: progress.clamp(0.0, 1.0),
+                });
             })
-            .await
-        };
-        drop(progress_tx);
-        let _ = forwarder.await;
+            .await;
+        cleanup_clipboard_temp(&path);
         match result {
             Ok(_) => {
                 let _ = ui_tx.send(UiMessage::UploadDone { chat_id, token });
@@ -3829,7 +3872,8 @@ fn spawn_doc_download(
     }
     // User-initiated (a click on the voice/file card): use the fast budget
     // so it never queues behind the startup media backlog.
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .thumb_sem
             .clone()
@@ -3878,7 +3922,8 @@ fn spawn_sticker_download(
     {
         return;
     }
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .sem
             .clone()
@@ -3920,7 +3965,8 @@ fn spawn_thumb_download(
             return;
         }
     };
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .thumb_sem
             .clone()
@@ -3954,7 +4000,31 @@ fn spawn_thumb_download(
 /// currently open chat (that's visible already). Best-effort: any
 /// notify-rust error is silently ignored.
 pub fn notify_new_message(open_chat: Option<i64>, chat_id: i64, title: &str, preview: &str) {
-    if open_chat == Some(chat_id) {
+    notify_new_message_inner(open_chat, chat_id, title, preview, None);
+}
+
+fn notify_new_message_guarded(
+    open_chat: Option<i64>,
+    chat_id: i64,
+    title: &str,
+    preview: &str,
+    active: Arc<std::sync::atomic::AtomicBool>,
+) {
+    notify_new_message_inner(open_chat, chat_id, title, preview, Some(active));
+}
+
+fn notify_new_message_inner(
+    open_chat: Option<i64>,
+    chat_id: i64,
+    title: &str,
+    preview: &str,
+    active: Option<Arc<std::sync::atomic::AtomicBool>>,
+) {
+    if open_chat == Some(chat_id)
+        || active.as_ref().is_some_and(|active| {
+            !active.load(std::sync::atomic::Ordering::SeqCst)
+        })
+    {
         return;
     }
     // Run the (blocking, D-Bus-backed) notify-rust call on its own OS thread.
@@ -3975,6 +4045,11 @@ pub fn notify_new_message(open_chat: Option<i64>, chat_id: i64, title: &str, pre
     let title = title.to_owned();
     let preview = preview.to_owned();
     std::thread::spawn(move || {
+        if active.is_some_and(|active| {
+            !active.load(std::sync::atomic::Ordering::SeqCst)
+        }) {
+            return;
+        }
         let _ = notify_rust::Notification::new()
             .summary(&title)
             .body(&preview)
@@ -4074,6 +4149,24 @@ mod tests {
         if let Some(v) = saved {
             std::env::set_var("DBUS_SESSION_BUS_ADDRESS", v);
         }
+    }
+
+    #[test]
+    fn clipboard_cleanup_only_matches_generated_paste_files() {
+        let cache = Path::new("/account/cache");
+        assert!(is_clipboard_temp_at(
+            cache,
+            Path::new("/account/cache/paste/paste-1-2-3.png")
+        ));
+        assert!(!is_clipboard_temp_at(cache, Path::new("/home/user/picture.png")));
+        assert!(!is_clipboard_temp_at(
+            cache,
+            Path::new("/account/cache/paste/user-picked.png")
+        ));
+        assert!(!is_clipboard_temp_at(
+            cache,
+            Path::new("/account/cache/paste/nested/paste-1.png")
+        ));
     }
 
     #[test]

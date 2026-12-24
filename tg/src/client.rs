@@ -2,6 +2,7 @@
 //!
 //! Authentication flows live in the sibling [`crate::auth`] module.
 
+use std::io::Read as _;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -16,14 +17,86 @@ use crate::model::{
     GlobalHit, MediaKind, MessageInfo, ParticipantRole, ParticipantRow, ReactionInfo, SelfProfile,
     StickerDoc, StickerSetInfo,
 };
+use crate::secure_fs::{
+    correct_private_file_permissions, ensure_private_dir, read_magic_bytes, AtomicFile,
+};
 use crate::session::FileSession;
+
+const MAX_DOWNLOAD_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+
+struct DownloadFile {
+    output: AtomicFile,
+    size: u64,
+}
+
+impl DownloadFile {
+    fn new(destination: &std::path::Path) -> Result<Self> {
+        Ok(Self {
+            output: AtomicFile::new(destination)?,
+            size: 0,
+        })
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        self.size = self
+            .size
+            .checked_add(chunk.len() as u64)
+            .context("download size overflow")?;
+        if self.size > MAX_DOWNLOAD_SIZE {
+            anyhow::bail!("download exceeds Telegram's 4 GiB limit");
+        }
+        self.output.write_all(chunk)?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<bool> {
+        if self.size == 0 {
+            return Ok(false);
+        }
+        self.output.commit()?;
+        Ok(true)
+    }
+}
+
+async fn download_to_file(
+    client: &Client,
+    downloadable: &impl Downloadable,
+    destination: &std::path::Path,
+) -> Result<bool> {
+    let mut output = DownloadFile::new(destination)?;
+    let mut download = client.iter_download(downloadable);
+    while let Some(chunk) = download.next().await? {
+        output.write_chunk(&chunk)?;
+    }
+    output.finish()
+}
+
+fn cached_media_file(path: &std::path::Path) -> Result<Option<std::path::PathBuf>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() {
+        anyhow::bail!("cached media path is not a regular file: {}", path.display());
+    }
+    if metadata.len() > MAX_DOWNLOAD_SIZE {
+        anyhow::bail!("cached media exceeds Telegram's 4 GiB limit");
+    }
+    if metadata.len() == 0 {
+        std::fs::remove_file(path)?;
+        return Ok(None);
+    }
+    correct_private_file_permissions(path)?;
+    Ok(Some(path.to_path_buf()))
+}
 
 /// Wrapped Telegram client with the network runtime running in the background.
 pub struct Telegram {
     session: Arc<FileSession>,
     client: Client,
     updates: tokio::sync::mpsc::Receiver<UpdatesLike>,
-    runner: tokio::task::JoinHandle<()>,
+    runner: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Telegram {
@@ -40,7 +113,7 @@ impl Telegram {
             session,
             client,
             updates,
-            runner,
+            runner: std::sync::Mutex::new(Some(runner)),
         })
     }
 
@@ -251,9 +324,9 @@ impl Telegram {
         msg_id: i32,
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
         let cached = dir.join(format!("{msg_id}.jpg"));
-        if cached.exists() {
+        if let Some(cached) = cached_media_file(&cached)? {
             return Ok(Some(cached));
         }
         let msgs = self
@@ -267,19 +340,9 @@ impl Telegram {
         let Some(size) = media_downloadable(msg.media().as_ref()) else {
             return Ok(None);
         };
-        let mut it = self.client.iter_download(&size);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let path = dir.join(format!("{msg_id}.jpg"));
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(Some(path))
+        Ok(download_to_file(&self.client, &size, &cached)
+            .await?
+            .then_some(cached))
     }
 
     /// Marks all messages in a chat as read (server side).
@@ -465,7 +528,7 @@ impl Telegram {
         msg_id: i32,
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
         let msgs = self
             .client
             .get_messages_by_id(*peer_ref, &[msg_id])
@@ -482,20 +545,12 @@ impl Telegram {
         // avoid path traversal when building the cache path.
         let safe_name = raw_name.rsplit(['/', '\\']).next().unwrap_or("file");
         let cached = dir.join(format!("{msg_id}_{safe_name}"));
-        if cached.exists() {
+        if cached_media_file(&cached)?.is_some() {
             return Ok(transcode_ogg_for_playback(&cached));
         }
-        let mut it = self.client.iter_download(&doc);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
+        if !download_to_file(&self.client, &doc, &cached).await? {
             return Ok(None);
         }
-        let tmp = dir.join(format!("{msg_id}.tmp"));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &cached)?;
         Ok(transcode_ogg_for_playback(&cached))
     }
 
@@ -508,9 +563,9 @@ impl Telegram {
         msg_id: i32,
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
         let cached = dir.join(format!("{msg_id}.webp"));
-        if cached.exists() {
+        if let Some(cached) = cached_media_file(&cached)? {
             return Ok(Some(cached));
         }
         let msgs = self
@@ -535,18 +590,9 @@ impl Telegram {
         ) {
             return Ok(None);
         }
-        let mut it = self.client.iter_download(doc);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let tmp = dir.join(format!("{msg_id}.tmp"));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &cached)?;
-        Ok(Some(cached))
+        Ok(download_to_file(&self.client, doc, &cached)
+            .await?
+            .then_some(cached))
     }
 
     /// Sends an existing sticker (by its document id + access hash) to a chat,
@@ -597,15 +643,15 @@ impl Telegram {
         file_reference: Vec<u8>,
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
         // Cache probe first (both extensions we may have written).
         let cached_webp = dir.join(format!("{doc_id}.webp"));
         let cached_jpg = dir.join(format!("{doc_id}.jpg"));
-        if cached_webp.exists() {
-            return Ok(Some(cached_webp));
+        if let Some(cached) = cached_media_file(&cached_webp)? {
+            return Ok(Some(cached));
         }
-        if cached_jpg.exists() {
-            return Ok(Some(cached_jpg));
+        if let Some(cached) = cached_media_file(&cached_jpg)? {
+            return Ok(Some(cached));
         }
         let location_for = |thumb: &str| {
             tl::enums::InputFileLocation::InputDocumentFileLocation(
@@ -618,12 +664,19 @@ impl Telegram {
             )
         };
         for size in ["s", ""] {
-            let mut it = self.client.iter_download(&RawPhoto(location_for(size)));
-            let mut bytes = Vec::new();
-            while let Some(chunk) = it.next().await? {
-                bytes.extend_from_slice(&chunk);
+            let staging = dir.join(format!("{doc_id}.download"));
+            if !download_to_file(&self.client, &RawPhoto(location_for(size)), &staging).await? {
+                continue;
+            }
+            let mut bytes = Vec::with_capacity(12);
+            if let Err(error) = std::fs::File::open(&staging)
+                .and_then(|file| file.take(12).read_to_end(&mut bytes))
+            {
+                let _ = std::fs::remove_file(&staging);
+                return Err(error.into());
             }
             if !Self::decodable_image(&bytes) {
+                std::fs::remove_file(&staging)?;
                 continue;
             }
             let ext = if bytes.starts_with(b"\xff\xd8") {
@@ -632,9 +685,10 @@ impl Telegram {
                 "webp"
             };
             let cached = dir.join(format!("{doc_id}.{ext}"));
-            let tmp = dir.join(format!("{doc_id}.tmp"));
-            std::fs::write(&tmp, &bytes)?;
-            std::fs::rename(&tmp, &cached)?;
+            if let Err(error) = std::fs::rename(&staging, &cached) {
+                let _ = std::fs::remove_file(&staging);
+                return Err(error.into());
+            }
             return Ok(Some(cached));
         }
         Ok(None)
@@ -852,10 +906,13 @@ impl Telegram {
         Ok(())
     }
 
-    /// Stops the network runtime.
-    pub async fn shutdown(self) {
-        drop(self.client);
-        let _ = self.runner.await;
+    /// Stops the network runtime immediately and waits for its task to exit.
+    pub async fn shutdown(&self) {
+        let runner = self.runner.lock().unwrap().take();
+        if let Some(runner) = runner {
+            runner.abort();
+            let _ = runner.await;
+        }
     }
 
     /// Downloads a user's profile photo (small "a" size, ~160 px) into `dir`,
@@ -865,10 +922,10 @@ impl Telegram {
         peer_ref: &grammers_session::types::PeerRef,
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
         let peer_id = peer_ref.id.bot_api_dialog_id().context("invalid peer ID")?;
         let cached = dir.join(format!("{peer_id}.jpg"));
-        if cached.exists() {
+        if let Some(cached) = cached_media_file(&cached)? {
             return Ok(Some(cached));
         }
         if peer_ref.id.kind() != grammers_session::types::PeerKind::User {
@@ -923,18 +980,9 @@ impl Telegram {
                 thumb_size: size.r#type.clone(),
             },
         );
-        let mut it = self.client.iter_download(&RawPhoto(location));
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let tmp = cached.with_extension("tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &cached)?;
-        Ok(Some(cached))
+        Ok(download_to_file(&self.client, &RawPhoto(location), &cached)
+            .await?
+            .then_some(cached))
     }
 
     /// Fetches detailed info about a chat for the info side panel.
@@ -1431,18 +1479,7 @@ impl Telegram {
                 photo_id,
             },
         );
-        let mut it = self.client.iter_download(&RawPhoto(location));
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
-            return Ok(false);
-        }
-        let tmp = cached.with_extension("tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, cached)?;
-        Ok(true)
+        download_to_file(&self.client, &RawPhoto(location), cached).await
     }
 }
 
@@ -1664,9 +1701,9 @@ pub fn media_kind_of_document(doc: &grammers_client::media::Document) -> Option<
 /// Returns the WAV path on success, the original path otherwise (a missing
 /// system ffmpeg degrades to a logged playback failure, never an error).
 fn transcode_ogg_for_playback(cached: &std::path::Path) -> Option<std::path::PathBuf> {
-    let is_ogg = std::fs::read(cached)
+    let is_ogg = read_magic_bytes(cached)
         .ok()
-        .is_some_and(|b| b.starts_with(b"OggS"));
+        .is_some_and(|bytes| bytes == b"OggS");
     if !is_ogg {
         return Some(cached.to_path_buf());
     }
@@ -1913,4 +1950,36 @@ fn pick_photo_size(photo: &Photo) -> Option<(u32, u32, PhotoSize)> {
         .or_else(|| downloadables.last())
         .cloned()?;
     Some(chosen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloads_reject_overflow_and_clean_partials() {
+        let dir = std::env::temp_dir().join(format!("tg-download-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("media");
+        let mut download = DownloadFile::new(&path).unwrap();
+        download.size = MAX_DOWNLOAD_SIZE;
+        assert!(download.write_chunk(&[1]).is_err());
+        drop(download);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn empty_downloads_do_not_create_cache_files() {
+        let dir = std::env::temp_dir().join(format!("tg-download-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("media");
+        assert!(!DownloadFile::new(&path).unwrap().finish().unwrap());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+    }
 }

@@ -1421,7 +1421,15 @@ impl State {
                 self.cache_bytes = Some(bytes);
                 self.confirm_clear_cache = false;
             }
-            UiMessage::LoggedOut => self.reset_to_login(),
+            UiMessage::LoggedOut { server_error } => {
+                self.reset_to_login();
+                if let Some(error) = server_error {
+                    self.login_error = true;
+                    self.status = format!(
+                        "Signed out locally, but server session revocation failed: {error}"
+                    );
+                }
+            }
             UiMessage::Error(e) => {
                 self.loading = false;
                 if !self.authenticated {
@@ -5248,7 +5256,7 @@ mod tests {
         state.scroll_offset = 250.0;
         let epoch_before = state.layout_epoch;
 
-        state.on_message(UiMessage::LoggedOut);
+        state.on_message(UiMessage::LoggedOut { server_error: None });
 
         assert!(!state.authenticated);
         assert_eq!(state.login_step, LoginStep::Phone);
@@ -5279,8 +5287,21 @@ mod tests {
         assert_ne!(state.layout_epoch, epoch_before, "layout cache invalidated");
         // Kept on purpose.
         let theme_before = state.theme_mode;
-        state.on_message(UiMessage::LoggedOut);
+        state.on_message(UiMessage::LoggedOut { server_error: None });
         assert_eq!(state.theme_mode, theme_before, "theme survives logout");
+    }
+
+    #[test]
+    fn logout_preserves_server_revocation_failure_in_status() {
+        let (mut state, _) = demo_state();
+        state.authenticated = true;
+        state.on_message(UiMessage::LoggedOut {
+            server_error: Some("network unavailable".into()),
+        });
+        assert!(!state.authenticated);
+        assert!(state.login_error);
+        assert!(state.status.contains("Signed out locally"));
+        assert!(state.status.contains("network unavailable"));
     }
 
     #[test]

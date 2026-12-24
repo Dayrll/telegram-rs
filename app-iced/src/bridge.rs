@@ -539,8 +539,9 @@ pub enum UiMessage {
     SessionRevoked { hash: i64 },
     /// The media cache was wiped; `bytes` = the remaining cache size.
     CacheCleared { bytes: u64 },
-    /// The session was logged out: the UI resets to the sign-in screen.
-    LoggedOut,
+    /// The session was logged out locally. A server revocation failure is
+    /// shown separately and never prevents the local credentials being purged.
+    LoggedOut { server_error: Option<String> },
     /// A member of the open chat changed server-side (promoted, demoted,
     /// banned or removed); the UI re-requests the participant list.
     MemberUpdated { chat_id: i64, user_id: i64 },

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use grammers_client::client::SignInError;
 use tg::client::Telegram;
-use tg::session::{load_or_new, save};
+use tg::session::{load_secure, save_secure};
 
 const ENV_PATH: &str = ".env";
 const SESSION_PATH: &str = ".tg.session";
@@ -94,7 +94,9 @@ async fn main() -> anyhow::Result<()> {
     let api_id: i32 = var(&env, "API_ID")?.parse()?;
     let api_hash = var(&env, "API_HASH")?;
 
-    let session = Arc::new(load_or_new(Path::new(SESSION_PATH)));
+    let session = Arc::new(
+        load_secure(Path::new(SESSION_PATH), "legacy")?.unwrap_or_default(),
+    );
     let tg = Telegram::connect(session.clone(), api_id).await?;
 
     let authorized = tg.is_authorized().await?;
@@ -110,7 +112,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if tg.is_authorized().await? {
-        save(&session, Path::new(SESSION_PATH))?;
+        save_secure(&session, Path::new(SESSION_PATH), "legacy")?;
         println!("Session saved to {SESSION_PATH}");
         if let Ok(me) = tg.client().get_me().await {
             println!("Signed in as: {}", me.first_name().unwrap_or("?"));

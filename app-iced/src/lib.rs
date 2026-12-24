@@ -48,9 +48,43 @@ pub fn looks_like_image(path: &str) -> bool {
     tg::client::is_image(std::path::Path::new(path))
 }
 
+/// Writes clipboard bytes into the application's private cache. Exclusive
+/// creation prevents symlink clobbering; the network runtime removes the file
+/// after the upload finishes or fails.
+fn write_clipboard_temp(ext: &str, bytes: &[u8]) -> Option<String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let dir = network::cache_dir().join("paste");
+    tg::secure_fs::ensure_private_dir(&dir).ok()?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    for _ in 0..32 {
+        let path = dir.join(format!(
+            "paste-{}-{nonce}-{}.{ext}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = match tg::secure_fs::create_private_file(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        if file.write_all(bytes).is_ok() {
+            return Some(path.to_string_lossy().into_owned());
+        }
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    None
+}
+
 /// Ctrl+V paste: read an image off the system clipboard (if one is there),
-/// write it to a temp PNG, and hand the path back for the normal media-send
-/// path. Returns `None` when the clipboard holds text instead of an image.
+/// write it to a private cache file, and hand the path back for the normal
+/// media-send path. Returns `None` when the clipboard holds text.
 fn paste_clipboard_image() -> Option<String> {
     // Try the native Wayland clipboard first (wl-paste), then fall back to
     // arboard for X11/Windows/macOS. arboard's own Wayland support only works
@@ -72,12 +106,7 @@ fn paste_clipboard_image() -> Option<String> {
     ::image_codec::DynamicImage::ImageRgba8(rgba)
         .write_to(&mut std::io::Cursor::new(&mut buf), ::image_codec::ImageFormat::Png)
         .ok()?;
-    let path = std::env::temp_dir().join(format!(
-        "telegram-rs-paste-{}.png",
-        std::process::id()
-    ));
-    std::fs::write(&path, buf).ok()?;
-    Some(path.to_string_lossy().into_owned())
+    write_clipboard_temp("png", &buf)
 }
 
 /// Reads an image from the Wayland clipboard via the `wl-paste` CLI
@@ -94,17 +123,12 @@ fn paste_via_wl_paste() -> Option<String> {
     let types = String::from_utf8_lossy(&types.stdout);
     // Use the exact advertised image mime instead of assuming `image/png`:
     // hardcoding png made JPEG/WebP clips silently fail on Wayland.
-    let pid = std::process::id();
     let sub = types
         .split_whitespace()
         .map(|t| t.strip_prefix("image/"))
         .flatten()
         .find(|s| matches!(*s, "png" | "jpeg" | "jpg" | "webp" | "gif" | "bmp"))?;
     let ext = if sub == "jpeg" { "jpg" } else { sub };
-    let path = std::env::temp_dir().join(format!(
-        "telegram-rs-paste-{}.{ext}",
-        pid
-    ));
     let out = Command::new("wl-paste")
         .arg("-t")
         .arg(format!("image/{sub}"))
@@ -114,8 +138,7 @@ fn paste_via_wl_paste() -> Option<String> {
     if !out.status.success() || out.stdout.is_empty() {
         return None;
     }
-    std::fs::write(&path, &out.stdout).ok()?;
-    Some(path.to_string_lossy().into_owned())
+    write_clipboard_temp(ext, &out.stdout)
 }
 
 /// Characters that terminate an inline URL (whitespace + closing

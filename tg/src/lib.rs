@@ -7,4 +7,6 @@ pub mod client;
 pub mod forum;
 pub mod model;
 pub mod privacy;
+pub mod secure_fs;
 pub mod session;
+pub mod session_crypto;

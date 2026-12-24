@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   layer 237, including the new session trait, update stream, and sticker model.
 
 ### Security
+- Encrypted Telegram session files with account-bound XChaCha20-Poly1305 keys
+  in the OS keyring, migrated legacy plaintext sessions, and made session and
+  media writes atomic with owner-only file and directory permissions.
+- Streamed downloads through private temporary files with Telegram's 4 GiB
+  size cap, rejecting empty or oversized payloads and removing partial files.
+- Clipboard image uploads now delete only their own private temporary files;
+  logout stops updates and background transfers before purging the current
+  session and downloaded account media, including after server revocation errors.
 - Pinned every GitHub Action to an immutable commit, pinned and SHA-256
   verified `appimagetool`, built release artifacts from the exact release tag,
   and attached per-platform SHA-256 checksums.
