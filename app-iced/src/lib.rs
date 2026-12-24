@@ -5408,7 +5408,8 @@ pub fn run() -> iced::Result {
 fn window_icon() -> iced::window::Icon {
     const PX: u32 = 128;
     let pixmap = crate::icons::render_logo_rgba(PX);
-    iced::window::icon::from_rgba(pixmap.data().to_vec(), PX, PX).expect("window icon")
+    iced::window::icon::from_rgba(crate::icons::straight_rgba(&pixmap), PX, PX)
+        .expect("window icon")
 }
 
 /// The application theme: iced's own palette follows our light/dark mode so
