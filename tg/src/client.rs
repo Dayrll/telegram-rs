@@ -1721,7 +1721,13 @@ fn transcode_ogg_for_playback(cached: &std::path::Path) -> Option<std::path::Pat
         return Some(cached.to_path_buf());
     }
     let wav = cached.with_extension("wav");
-    if wav.exists() {
+    let source_modified = std::fs::metadata(cached).and_then(|m| m.modified()).ok();
+    let derivative_is_current = std::fs::metadata(&wav)
+        .and_then(|m| m.modified())
+        .ok()
+        .zip(source_modified)
+        .is_some_and(|(derivative, source)| derivative >= source);
+    if derivative_is_current {
         return Some(wav);
     }
     let staging = match AtomicFile::new(&wav) {
