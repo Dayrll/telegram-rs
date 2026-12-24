@@ -80,6 +80,12 @@ impl AccountRegistry {
     /// memory. If there is no registry yet, existing legacy data is migrated.
     pub fn load(root: impl AsRef<Path>) -> io::Result<Self> {
         let root = root.as_ref();
+        tg::secure_fs::ensure_private_dir(&root.join("accounts"))?;
+        let _lock = lock_registry(root)?;
+        Self::load_locked(root)
+    }
+
+    fn load_locked(root: &Path) -> io::Result<Self> {
         let registry_path = root.join("accounts").join("registry");
         let text = match fs::read_to_string(&registry_path) {
             Ok(text) => text,
@@ -131,6 +137,8 @@ impl AccountRegistry {
     pub fn add(&mut self, root: impl AsRef<Path>) -> io::Result<AccountId> {
         let root = root.as_ref();
         fs::create_dir_all(root.join("accounts"))?;
+        let _lock = lock_registry(root)?;
+        *self = Self::load_locked(root)?;
         let id = allocate_id(root, &self.order)?;
         let paths = AccountPaths::new(root, id);
         fs::create_dir(paths.directory())?;
@@ -155,6 +163,10 @@ impl AccountRegistry {
     /// Removes an account from the registry without deleting its files. This
     /// keeps removal recoverable and prevents an I/O error from losing data.
     pub fn remove(&mut self, root: impl AsRef<Path>, id: AccountId) -> io::Result<bool> {
+        let root = root.as_ref();
+        tg::secure_fs::ensure_private_dir(&root.join("accounts"))?;
+        let _lock = lock_registry(root)?;
+        *self = Self::load_locked(root)?;
         let Some(index) = self.order.iter().position(|candidate| *candidate == id) else {
             return Ok(false);
         };
@@ -163,12 +175,16 @@ impl AccountRegistry {
         if next.active == Some(id) {
             next.active = next.order.first().copied();
         }
-        next.persist(root.as_ref())?;
+        next.persist(root)?;
         *self = next;
         Ok(true)
     }
 
     pub fn set_active(&mut self, root: impl AsRef<Path>, id: AccountId) -> io::Result<()> {
+        let root = root.as_ref();
+        tg::secure_fs::ensure_private_dir(&root.join("accounts"))?;
+        let _lock = lock_registry(root)?;
+        *self = Self::load_locked(root)?;
         if !self.contains(id) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -178,7 +194,7 @@ impl AccountRegistry {
         if self.active == Some(id) {
             return Ok(());
         }
-        write_atomic(&root.as_ref().join("active-account"), format!("{id}\n").as_bytes())?;
+        write_atomic(&root.join("active-account"), format!("{id}\n").as_bytes())?;
         self.active = Some(id);
         Ok(())
     }
@@ -195,6 +211,19 @@ impl AccountRegistry {
         // could instead expose a registry whose active id was never persisted.
         write_atomic(&root.join("accounts").join("registry"), text.as_bytes())
     }
+}
+
+fn lock_registry(root: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(root.join("accounts").join("registry.lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 fn read_active(root: &Path) -> Option<AccountId> {
@@ -398,7 +427,20 @@ mod tests {
         let registry = AccountRegistry::load(&dir.0).unwrap();
         assert_eq!(registry.active(), None);
         assert!(registry.order().is_empty());
-        assert!(!dir.0.join("accounts").exists());
+        assert!(dir.0.join("accounts").is_dir());
+    }
+
+    #[test]
+    fn stale_writers_merge_instead_of_losing_accounts() {
+        let dir = TestDir::new("stale-writers");
+        let mut first_writer = AccountRegistry::load(&dir.0).unwrap();
+        let mut second_writer = AccountRegistry::load(&dir.0).unwrap();
+        let first = first_writer.add(&dir.0).unwrap();
+        let second = second_writer.add(&dir.0).unwrap();
+
+        let loaded = AccountRegistry::load(&dir.0).unwrap();
+        assert_eq!(loaded.order(), &[first, second]);
+        assert_eq!(second_writer.order(), &[first, second]);
     }
 
     #[test]
@@ -519,6 +561,7 @@ mod tests {
             paths.data(),
             paths.last_chat(),
             paths.notifications(),
+            paths.emoji_recents(),
         ];
         for (name, destination) in LEGACY_FILES.iter().zip(destinations).take(moved) {
             fs::rename(dir.0.join(name), destination).unwrap();
