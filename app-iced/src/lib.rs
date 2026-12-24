@@ -4882,7 +4882,7 @@ fn build_layout(state: &State, pane_w: f32, view_h: f32) -> crate::state::MsgLay
     let heights: Vec<f32> = state
         .messages
         .iter()
-        .map(|m| est_row_height(m, pane_w))
+        .map(|m| est_row_height(state, m, pane_w))
         .collect();
 
     let mut tops = Vec::with_capacity(n);
@@ -4916,12 +4916,14 @@ fn build_layout(state: &State, pane_w: f32, view_h: f32) -> crate::state::MsgLay
 fn est_row_height(m: &MsgRow, pane_w: f32) -> f32 {
     // Stickers: fixed-size frameless block (image + timestamp + gaps).
     if m.sticker.is_some() {
-        let sender_h = if m.sender_name.is_some() && !m.out {
-            theme::font::TIMESTAMP * 1.3 + 4.0
+        let sender_h = if !m.out {
+            m.sender_name.as_deref().map_or(0.0, |name| {
+                small_height(name, STICKER_SIZE) + 4.0
+            })
         } else {
             0.0
         };
-        return STICKER_SIZE + sender_h + theme::font::TIMESTAMP * 1.3 + 12.0;
+        return sender_h + STICKER_SIZE + 4.0 + meta_h;
     }
     let bubble_w = if m.out { pane_w * 0.6 } else { pane_w * 0.7 };
     let inner = (bubble_w - 2.0 * theme::layout::BUBBLE_PAD_X).max(1.0);
@@ -4938,7 +4940,9 @@ fn est_row_height(m: &MsgRow, pane_w: f32) -> f32 {
     let sender_h = if m.sender_name.is_some() && !m.out {
         theme::font::TIMESTAMP * 1.3 + 4.0
     } else {
-        0.0
+        m.forwarded_from
+            .as_ref()
+            .map(|from| ("Forwarded", from.clone()))
     };
 
     // Document card: icon row (~30 px) + optional caption.
@@ -4954,25 +4958,25 @@ fn est_row_height(m: &MsgRow, pane_w: f32) -> f32 {
     let text_h = if m.text.is_empty() {
         0.0
     } else {
-        // ~0.52em average advance per char, 1.3 line height, wrapped at `inner`.
-        let per_line = (inner / (font_h * 0.52)).floor().max(1.0);
-        let lines = (m.text.chars().count() as f32 / per_line).ceil();
-        lines * font_h * 1.3
+        message_body_height(&m.text, &m.code, inner)
     };
     let caption = if (m.photo.is_some() || m.doc.is_some()) && !m.text.is_empty() {
         6.0
     } else {
-        0.0
+        let chip_h = m.reactions.iter().fold(0.0_f32, |height, reaction| {
+            let emoji_h = measured_text_height(
+                &reaction.emoji,
+                Vec::new(),
+                inner,
+                theme::font::TIMESTAMP,
+                emoji_font(),
+            );
+            let count_h = small_height(&reaction.count.max(1).to_string(), inner);
+            height.max(emoji_h.max(count_h) + 4.0)
+        });
+        bubble_h + 3.0 + chip_h
     };
-    let body_gap = if quote_h > 0.0 { 6.0 } else { 0.0 };
-    2.0 * theme::layout::BUBBLE_PAD_Y
-        + quote_h
-        + sender_h
-        + body_gap
-        + doc_h
-        + photo_h
-        + caption
-        + text_h
+    bubble_h.max(meta_h)
 }
 
 // ---------------------------------------------------------------------------
@@ -5561,15 +5565,15 @@ mod tests {
         let _ = el;
 
         // Height estimate: fixed-size block, independent of the pane width.
-        let h_narrow = est_row_height(&state.messages[0], 400.0);
-        let h_wide = est_row_height(&state.messages[0], 1200.0);
+        let h_narrow = est_row_height(&state, &state.messages[0], 400.0);
+        let h_wide = est_row_height(&state, &state.messages[0], 1200.0);
         assert_eq!(h_narrow, h_wide, "sticker rows have a fixed height");
         assert!(
             h_wide > 180.0 && h_wide < 320.0,
             "sane magnitude, got {h_wide}"
         );
         // Sender name adds a line for incoming group stickers only.
-        let out_h = est_row_height(&state.messages[1], 800.0);
+        let out_h = est_row_height(&state, &state.messages[1], 800.0);
         assert!(out_h < h_wide, "no sender line on outgoing stickers");
     }
 
