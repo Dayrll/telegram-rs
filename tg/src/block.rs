@@ -26,7 +26,7 @@ impl Telegram {
             })
             .await
             .context("blocking user")?;
-        if matches!(result, grammers_client::tl::enums::Bool::False) {
+        if !result {
             return Err(Error::telegram("blocking user was rejected"));
         }
         Ok(())
@@ -42,7 +42,7 @@ impl Telegram {
             })
             .await
             .context("unblocking user")?;
-        if matches!(result, grammers_client::tl::enums::Bool::False) {
+        if !result {
             return Err(Error::telegram("unblocking user was rejected"));
         }
         Ok(())

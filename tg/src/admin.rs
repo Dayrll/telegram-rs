@@ -101,7 +101,11 @@ impl Telegram {
         else {
             return Err(crate::Error::telegram("resolved peer is not a user"));
         };
-        user.to_ref().await.context("resolved user has no access hash")
+        let peer = user
+            .to_ref()
+            .await
+            .map_err(|error| crate::Error::telegram(error.to_string()))?;
+        peer.context("resolved user has no access hash")
     }
     /// Grants every admin right to `user_id` (`channels.editAdmin`, all
     /// flags set). Channels/supergroups only.
