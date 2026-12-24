@@ -19,3 +19,7 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+[patch.crates-io]
+# Static Windows builds need LOT_BUILD; macOS links libc++, not libstdc++.
+rlottie-sys = { git = "https://github.com/Dayrll/rlottie-rs", rev = "8ed79f8a18dcfc9789f35c7529eb699f664f0faf" }
+
