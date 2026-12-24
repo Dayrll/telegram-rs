@@ -6,7 +6,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -14,12 +13,16 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub struct AccountId(u64);
 
 impl AccountId {
-    fn parse(text: &str) -> Option<Self> {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
         let id = text.trim().parse().ok()?;
         (id != 0).then_some(Self(id))
     }
 
-    fn directory_name(self) -> String {
+    pub fn directory_name(self) -> String {
         self.0.to_string()
     }
 }
@@ -66,6 +69,10 @@ impl AccountPaths {
 
     pub fn notifications(&self) -> PathBuf {
         self.directory.join("notifications")
+    }
+
+    pub fn emoji_recents(&self) -> PathBuf {
+        self.directory.join("emoji-recents")
     }
 }
 
@@ -136,13 +143,13 @@ impl AccountRegistry {
     /// session and UI marker files are created later by their normal users.
     pub fn add(&mut self, root: impl AsRef<Path>) -> io::Result<AccountId> {
         let root = root.as_ref();
-        fs::create_dir_all(root.join("accounts"))?;
+        tg::secure_fs::ensure_private_dir(&root.join("accounts"))?;
         let _lock = lock_registry(root)?;
         *self = Self::load_locked(root)?;
         let id = allocate_id(root, &self.order)?;
         let paths = AccountPaths::new(root, id);
-        fs::create_dir(paths.directory())?;
-        if let Err(error) = fs::create_dir(paths.data()) {
+        tg::secure_fs::ensure_private_dir(paths.directory())?;
+        if let Err(error) = tg::secure_fs::ensure_private_dir(&paths.data()) {
             let _ = fs::remove_dir(paths.directory());
             return Err(error);
         }
@@ -232,12 +239,7 @@ fn read_active(root: &Path) -> Option<AccountId> {
 
 fn allocate_id(root: &Path, existing: &[AccountId]) -> io::Result<AccountId> {
     for _ in 0..128 {
-        let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        let id = AccountId(nanos ^ sequence.rotate_left(17) ^ u64::from(std::process::id()));
+        let id = AccountId(tg::session::random_account_id()?);
         if id.0 != 0
             && !existing.contains(&id)
             && !AccountPaths::new(root, id).directory().exists()
@@ -261,7 +263,14 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     for _ in 0..128 {
         let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let temporary = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temporary) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&temporary) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -284,7 +293,13 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     ))
 }
 
-const LEGACY_FILES: [&str; 4] = [".tg.session", "data", "last-chat", "notifications"];
+const LEGACY_FILES: [&str; 5] = [
+    ".tg.session",
+    "data",
+    "last-chat",
+    "notifications",
+    "emoji-recents",
+];
 const LEGACY_TRANSACTION_FILE: &str = "legacy-migration";
 
 fn legacy_transaction_path(root: &Path) -> PathBuf {
@@ -305,14 +320,14 @@ fn migrate_legacy(root: &Path) -> io::Result<AccountRegistry> {
     if !LEGACY_FILES.iter().any(|name| root.join(name).exists()) {
         return Ok(AccountRegistry::default());
     }
-    fs::create_dir_all(root.join("accounts"))?;
+    tg::secure_fs::ensure_private_dir(&root.join("accounts"))?;
     let id = allocate_id(root, &[])?;
     migrate_legacy_as(root, id)
 }
 
 fn migrate_legacy_as(root: &Path, id: AccountId) -> io::Result<AccountRegistry> {
     let paths = AccountPaths::new(root, id);
-    fs::create_dir(paths.directory())?;
+    tg::secure_fs::ensure_private_dir(paths.directory())?;
     if let Err(error) = write_atomic(
         &legacy_transaction_path(root),
         format!("{}\n", id.directory_name()).as_bytes(),
@@ -330,6 +345,7 @@ fn finish_legacy_migration(root: &Path, id: AccountId) -> io::Result<AccountRegi
         paths.data(),
         paths.last_chat(),
         paths.notifications(),
+        paths.emoji_recents(),
     ];
 
     let result = (|| {
@@ -380,6 +396,7 @@ fn rollback_legacy_migration(root: &Path, id: AccountId) -> io::Result<()> {
         paths.data(),
         paths.last_chat(),
         paths.notifications(),
+        paths.emoji_recents(),
     ];
     for (name, destination) in LEGACY_FILES.iter().zip(&destinations).rev() {
         let source = root.join(name);
@@ -397,6 +414,7 @@ fn rollback_legacy_migration(root: &Path, id: AccountId) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TestDir(PathBuf);
 
@@ -512,6 +530,7 @@ mod tests {
         fs::write(dir.0.join("data/theme-mode"), "light").unwrap();
         fs::write(dir.0.join("last-chat"), "42").unwrap();
         fs::write(dir.0.join("notifications"), "off").unwrap();
+        fs::write(dir.0.join("emoji-recents"), "🎉\n👍").unwrap();
 
         let registry = AccountRegistry::load(&dir.0).unwrap();
         let id = registry.active().unwrap();
@@ -520,6 +539,7 @@ mod tests {
         assert_eq!(fs::read_to_string(paths.data().join("theme-mode")).unwrap(), "light");
         assert_eq!(fs::read_to_string(paths.last_chat()).unwrap(), "42");
         assert_eq!(fs::read_to_string(paths.notifications()).unwrap(), "off");
+        assert_eq!(fs::read_to_string(paths.emoji_recents()).unwrap(), "🎉\n👍");
         for name in LEGACY_FILES {
             assert!(!dir.0.join(name).exists());
         }
@@ -577,6 +597,7 @@ mod tests {
         assert_eq!(fs::read_to_string(paths.data().join("theme-mode")).unwrap(), "light");
         assert_eq!(fs::read_to_string(paths.last_chat()).unwrap(), "42");
         assert_eq!(fs::read_to_string(paths.notifications()).unwrap(), "off");
+        assert_eq!(fs::read_to_string(paths.emoji_recents()).unwrap(), "🎉\n👍");
         assert!(!legacy_transaction_path(&dir.0).exists());
         assert_eq!(AccountRegistry::load(&dir.0).unwrap(), registry);
     }

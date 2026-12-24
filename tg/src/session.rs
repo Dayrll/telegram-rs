@@ -15,9 +15,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::secure_fs::{atomic_write, correct_private_file_permissions, ensure_private_dir};
 use crate::session_crypto::{SessionCipher, VERSIONED_MAGIC};
+use chacha20poly1305::aead::Generate;
 
 // ponytail: one save lock is enough for a desktop client; shard by path if needed.
 static SESSION_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Generates a nonzero, cryptographically random id for the account registry.
+/// Keeping generation here avoids another direct dependency in the UI crate.
+pub fn random_account_id() -> io::Result<u64> {
+    loop {
+        let bytes = <[u8; 8]>::try_generate().map_err(io::Error::other)?;
+        let id = u64::from_le_bytes(bytes);
+        if id != 0 {
+            return Ok(id);
+        }
+    }
+}
 
 /// In-memory serializable session, driven by our own persistence.
 #[derive(Default)]
@@ -211,6 +224,31 @@ pub fn load_secure(path: &Path, account_id: &str) -> io::Result<Option<FileSessi
     }
     let cipher = SessionCipher::load_or_create(account_id)?;
     load_with_cipher(path, &cipher)
+}
+
+/// Loads an account-bound session, accepting the pre-registry `legacy` key as
+/// a one-time migration fallback. A successful fallback is re-encrypted under
+/// the random account id before the session is used. Errors are never treated
+/// as an absent session.
+pub fn load_secure_migrated(path: &Path, account_id: &str) -> io::Result<Option<FileSession>> {
+    match load_secure(path, account_id) {
+        Ok(session) => Ok(session),
+        Err(account_error) if account_id != "legacy" => {
+            let session = load_secure(path, "legacy").map_err(|legacy_error| {
+                io::Error::new(
+                    legacy_error.kind(),
+                    format!(
+                        "account-bound decrypt failed: {account_error}; legacy decrypt failed: {legacy_error}"
+                    ),
+                )
+            })?;
+            if let Some(session) = &session {
+                save_secure(session, path, account_id)?;
+            }
+            Ok(session)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Encrypts and atomically saves an account session with private permissions.
