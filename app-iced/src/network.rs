@@ -2403,6 +2403,75 @@ fn media_to_row(
 /// Maps a core `MessageInfo` to a display row: splits the media kind into
 /// photo vs document, resolves forward origins against the dialog list and
 /// reuses any already-cached photo path.
+/// Hash all server-provided fields that can affect a history row. `Hash` uses
+/// length-delimited string/sequence encodings, avoiding ambiguous hand-built
+/// signatures such as `id:text.len()` concatenation.
+fn messages_signature(messages: &[tg::model::MessageInfo]) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    fn hash_media(media: &Option<tg::model::MediaKind>, hasher: &mut std::hash::DefaultHasher) {
+        use tg::model::MediaKind;
+        std::mem::discriminant(media).hash(hasher);
+        match media {
+            Some(MediaKind::Photo { width, height }) => (width, height).hash(hasher),
+            Some(
+                MediaKind::Document { name, size }
+                | MediaKind::Gif { name, size }
+                | MediaKind::Sticker { name, size, .. },
+            ) => (name, size).hash(hasher),
+            Some(MediaKind::Video {
+                name,
+                size,
+                duration,
+            }) => (name, size, duration.to_bits()).hash(hasher),
+            Some(MediaKind::Audio {
+                name,
+                size,
+                voice,
+                duration,
+            }) => (name, size, voice, duration.to_bits()).hash(hasher),
+            Some(MediaKind::Sticker { alt, .. }) => alt.hash(hasher),
+            None => {}
+        }
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    messages.len().hash(&mut hasher);
+    for message in messages {
+        (
+            message.id,
+            &message.text,
+            message.date,
+            message.out,
+            message.reply_to,
+            message.reply_to_top,
+            &message.sender_name,
+            message.sender_id,
+            message.pinned,
+        )
+            .hash(&mut hasher);
+        if let Some(forwarded) = &message.forwarded {
+            (forwarded.chat_id, &forwarded.name).hash(&mut hasher);
+        } else {
+            None::<(Option<i64>, Option<String>)>.hash(&mut hasher);
+        }
+        message.code.len().hash(&mut hasher);
+        for entity in &message.code {
+            (entity.start, entity.end, &entity.block).hash(&mut hasher);
+        }
+        message.custom_emoji.len().hash(&mut hasher);
+        for entity in &message.custom_emoji {
+            (&entity.range, entity.document_id).hash(&mut hasher);
+        }
+        hash_media(&message.media, &mut hasher);
+        message.reactions.len().hash(&mut hasher);
+        for reaction in &message.reactions {
+            (&reaction.emoji, reaction.count, reaction.mine).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 fn msg_row_from_info(
     m: tg::model::MessageInfo,
     chat_id: i64,
@@ -2546,7 +2615,7 @@ async fn serve(
     let refresh = std::time::Duration::from_secs(15);
     let mut last_refresh = std::time::Instant::now();
     let mut open_id: Option<i64> = None;
-    let mut open_sig: Option<(usize, String)> = None;
+    let mut open_sig: Option<u64> = None;
     // Bot-api id of the signed-in user, resolved lazily on the first
     // member-list fetch (sent to the UI as `MemberSelfId`).
     let mut self_id: Option<i64> = None;
@@ -2621,12 +2690,7 @@ async fn serve(
             if let Some(open) = open_id {
                 if let Some((title, peer_ref)) = peers.get(&open) {
                     if let Ok(msgs) = tg.get_messages(peer_ref, MESSAGE_LIMIT).await {
-                        let sig = (
-                            msgs.len(),
-                            msgs.iter()
-                                .map(|m| format!("{}:{}", m.id, m.text.len()))
-                                .collect::<String>(),
-                        );
+                        let sig = messages_signature(&msgs);
                         if Some(&sig) != open_sig.as_ref() {
                             open_sig = Some(sig);
                             let rows: Vec<MsgRow> = msgs
@@ -4182,6 +4246,53 @@ mod tests {
         assert!(
             rodio::Decoder::new(std::io::BufReader::new(file)).is_ok(),
             "rodio must decode the generated demo voice note"
+        );
+    }
+
+    #[test]
+    fn history_signature_detects_same_length_and_non_text_changes() {
+        let message = tg::model::MessageInfo {
+            id: 7,
+            text: "first".into(),
+            code: vec![],
+            custom_emoji: vec![],
+            date: 1,
+            out: false,
+            media: None,
+            reactions: vec![],
+            reply_to: None,
+            reply_to_top: None,
+            forwarded: None,
+            sender_name: None,
+            sender_id: None,
+            pinned: false,
+        };
+        let mut edited = message.clone();
+        edited.text = "other".into();
+        assert_ne!(
+            messages_signature(&[message.clone()]),
+            messages_signature(&[edited])
+        );
+
+        let mut reacted = message.clone();
+        reacted.reactions.push(tg::model::ReactionInfo {
+            emoji: "👍".into(),
+            count: 1,
+            mine: false,
+        });
+        assert_ne!(
+            messages_signature(&[message.clone()]),
+            messages_signature(&[reacted])
+        );
+
+        let mut media = message.clone();
+        media.media = Some(tg::model::MediaKind::Photo {
+            width: 640,
+            height: 480,
+        });
+        assert_ne!(
+            messages_signature(&[message]),
+            messages_signature(&[media])
         );
     }
 
