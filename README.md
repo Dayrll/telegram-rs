@@ -34,7 +34,7 @@ Measured on a real session (HiDPI 1.6×, Arch Linux, NVIDIA/Wayland, `--release`
 | **PSS** (proportional size, +NVIDIA driver) | **~47 MB** | — |
 | **Idle CPU** | **~1%** | — |
 | **Scroll, 420-msg chat** | **~275-380 rendered fps** | — |
-| **Threads** | **2** | dozens |
+| **Threads** | **UI + 1/account** | dozens |
 | **Binary size** | **~8 MB** | ~100+ MB |
 | **Persisted session** | **~12 KB** | SQLite DBs |
 | **Message latency** | < 1 s (push) | < 1 s |
@@ -104,10 +104,12 @@ telegram-rs\telegram-rs.exe  # or right-click → Extract and double-click teleg
 
 ### 2. First launch: sign in inside the app (any OS)
 
-On first launch the window shows a **sign-in screen** — enter your phone
-number, then the code you receive by Telegram, and (if enabled) your
-two-step verification password. The session is stored per-user (a `telegram-rs` data
-directory), and the app starts signed in next time.
+On first launch, choose **Add account**, then enter your phone number, the code
+you receive by Telegram, and (if enabled) your two-step verification password.
+Use the account bar to add or switch identities; all registered accounts remain
+connected in the background. Sessions and UI state live under random per-account
+directories in the `telegram-rs` data directory. Existing single-account data and
+its `legacy` encryption key are migrated automatically on first launch.
 
 No configuration file is needed for the released binaries: API credentials
 are embedded at build time. Custom builds can override them with a `.env`
@@ -161,6 +163,10 @@ batches — each release moves the needle, not dribbles.
   render in monospace
 - ✉️ **Message reactions** — right-click → quick-reaction strip (with a `+`
   picker) sends a Telegram reaction; existing reactions render as emoji chips
+- 👥 **Multi-account** — add and switch accounts without restarting; every account
+  keeps its own session, cache, drafts, QR login, notification preference and UI state
+- 🔔 **Background account notifications** — messages from inactive accounts still
+  raise desktop notifications labelled with the account name
 - 🔐 **Logout & QR login** — sign out in-app (Settings → Account), or sign in
   by scanning a QR code from the phone app
 - 🛡️ **Group admin tools** — promote/demote admins and kick/ban members from
@@ -180,8 +186,7 @@ batches — each release moves the needle, not dribbles.
 | 📞 Calls | Voice and video calls — the main missing piece for full parity |
 | 🔐 Privacy | Secret (end-to-end) chats *(later)* |
 
-> Out of scope for now: **multi-account** and **custom emoji** (premium-gated
-> upstream).
+> Out of scope for now: **custom emoji** (premium-gated upstream).
 
 ## Why it's light
 
@@ -190,7 +195,7 @@ batches — each release moves the needle, not dribbles.
 | **GPU rendering** | [Iced](https://iced.rs) on **wgpu** with the **GL backend** by default (`WGPU_BACKEND` overrides it; e.g. `vulkan`); **tiny-skia software** is the automatic fallback when no GPU adapter is found. |
 | **HiDPI-aware** | Rendered at physical resolution with scaled metrics — crisp text, no upscaling. |
 | **No database** | Session persisted in a **small binary file** (~12 KB), no SQLite. |
-| **Single network thread** | `current_thread` tokio runtime; 2 threads total (UI + network). |
+| **Independent account runtimes** | One `current_thread` tokio runtime per registered account; the UI plus one network thread per account. |
 | **No continuous redraw** | On-demand rendering; ~1% CPU at idle. |
 | **Tiny binary** | `opt-level="z"`, `lto="fat"`, `panic="abort"`, stripped symbols. |
 

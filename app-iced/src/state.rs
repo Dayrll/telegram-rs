@@ -30,11 +30,6 @@ fn write_theme_mode_at(path: &std::path::Path, m: ThemeMode) {
     let _ = std::fs::write(path, m.as_str());
 }
 
-/// Default location of the `theme-mode` file inside the app data dir.
-fn theme_mode_path() -> std::path::PathBuf {
-    crate::network::data_dir().join("theme-mode")
-}
-
 /// One-line preview of a message for list rows / reply snippets: the text,
 /// or a media placeholder when there is none.
 pub fn preview_text(
@@ -105,11 +100,6 @@ fn write_last_chat_at(path: &std::path::Path, id: Option<i64>) {
     };
 }
 
-/// Default location of the `last-chat` marker inside the app data dir.
-fn last_chat_path() -> std::path::PathBuf {
-    crate::network::data_dir().join("last-chat")
-}
-
 // ---------------------------------------------------------------------------
 // Emoji picker (composer): panel flag + recently used emojis
 // ---------------------------------------------------------------------------
@@ -136,11 +126,6 @@ fn write_emoji_recents_at(path: &std::path::Path, recents: &[String]) {
     let _ = std::fs::write(path, recents.join("\n"));
 }
 
-/// Default location of the `emoji-recents` file inside the app data dir.
-fn emoji_recents_path() -> std::path::PathBuf {
-    crate::network::data_dir().join("emoji-recents")
-}
-
 /// Sign-in flow step (only used while unauthenticated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginStep {
@@ -164,11 +149,6 @@ pub enum QrStage {
 // ---------------------------------------------------------------------------
 // Notifications preference persistence ("on"/"off" file in the data dir)
 // ---------------------------------------------------------------------------
-
-/// Default location of the `notifications` file inside the app data dir.
-fn notifications_path() -> std::path::PathBuf {
-    crate::network::data_dir().join("notifications")
-}
 
 /// Reads the persisted notifications flag from `path` (`"off"` = disabled,
 /// anything else — including a missing file — = enabled).
@@ -296,8 +276,10 @@ pub(crate) struct MsgLayoutCache {
 /// Application state.
 #[derive(Debug)]
 pub struct State {
-    /// Sender for requests to the network runtime.
+    /// Sender for requests to this account's network runtime.
     pub req_tx: tokio::sync::mpsc::UnboundedSender<Request>,
+    /// Per-account session, media and UI marker paths.
+    pub paths: Option<crate::accounts::AccountPaths>,
 
     pub dialogs: Vec<ChatRow>,
     /// Live server messages already folded into non-open dialog badges.
@@ -393,8 +375,6 @@ pub struct State {
     /// Monotonic token source for optimistic media sends (ties upload
     /// progress events back to their row).
     next_media_token: u64,
-    next_request_id: u64,
-    search_request_id: Option<u64>,
 
     /// Shared tray flags (open/quit) polled by the shell.
     pub tray_actions: Arc<crate::tray::TrayActions>,
@@ -607,6 +587,7 @@ impl State {
     pub fn new(req_tx: tokio::sync::mpsc::UnboundedSender<Request>) -> Self {
         Self {
             req_tx,
+            paths: None,
             dialogs: Vec::new(),
             seen_live_messages: HashSet::new(),
             messages: Vec::new(),
@@ -648,8 +629,6 @@ impl State {
             voice_sim_started: None,
             voice_paused_path: None,
             next_media_token: 1,
-            next_request_id: 0,
-            search_request_id: None,
             tray_actions: Arc::new(crate::tray::TrayActions::default()),
             login_step: LoginStep::Phone,
             login_input: String::new(),
@@ -723,6 +702,11 @@ impl State {
         }
     }
 
+    pub fn with_account_paths(mut self, paths: crate::accounts::AccountPaths) -> Self {
+        self.paths = Some(paths);
+        self
+    }
+
     /// Returns a downloaded custom emoji from this account's cache.
     pub fn custom_emoji_path(&self, document_id: i64) -> Option<std::path::PathBuf> {
         self.custom_emoji_paths.get(&document_id).cloned()
@@ -739,19 +723,22 @@ impl State {
     /// same flag).
     pub fn with_persist_ui(mut self, on: bool) -> Self {
         self.persist_ui = on;
-        self.initial_chat = read_last_chat_at(&last_chat_path());
+        self.initial_chat = self.paths.as_ref().and_then(|p| read_last_chat_at(&p.last_chat()));
         if on {
-            self.emoji_recents = read_emoji_recents_at(&emoji_recents_path());
-            self.notifications_on = read_notifications_at(&notifications_path());
+            if let Some(paths) = &self.paths {
+                self.emoji_recents = read_emoji_recents_at(&paths.emoji_recents());
+                self.notifications_on = read_notifications_at(&paths.notifications());
+            }
             use std::sync::atomic::Ordering;
             self.notify_pref
                 .0
                 .store(self.notifications_on, Ordering::SeqCst);
-            // Theme: restore from disk AND apply to the live palette so the
-            // very first frame already uses it.
-            let m = read_theme_mode_at(&theme_mode_path());
-            self.theme_mode = m;
-            crate::theme::set_mode(m);
+            // Theme is account-local just like drafts, recents and markers.
+            if let Some(paths) = &self.paths {
+                let m = read_theme_mode_at(&paths.data().join("theme-mode"));
+                self.theme_mode = m;
+                crate::theme::set_mode(m);
+            }
         }
         self
     }
@@ -765,7 +752,9 @@ impl State {
         };
         crate::theme::set_mode(self.theme_mode);
         if self.persist_ui {
-            write_theme_mode_at(&theme_mode_path(), self.theme_mode);
+            if let Some(paths) = &self.paths {
+                write_theme_mode_at(&paths.data().join("theme-mode"), self.theme_mode);
+            }
         }
     }
 
@@ -1316,12 +1305,7 @@ impl State {
                 }
                 self.invalidate_layout();
             }
-            UiMessage::SearchResults {
-                id,
-                query,
-                request_id,
-                hits,
-            } => {
+            UiMessage::SearchResults { id, query, hits } => {
                 // Guard races: only the active request may change results or
                 // clear the pending indicator. Compare normalized queries so
                 // leading/trailing whitespace doesn't reject a valid reply.
@@ -1330,10 +1314,7 @@ impl State {
                     (Some(SearchMode::InChat), Some(chat_id)) => self.open_chat == Some(chat_id),
                     _ => false,
                 };
-                if mode_matches
-                    && self.search_request_id == Some(request_id)
-                    && self.search_query.trim() == query.trim()
-                {
+                if mode_matches && self.search_query.trim() == query.trim() {
                     self.search_pending = false;
                     self.search_hits = hits;
                 }
@@ -1514,25 +1495,9 @@ impl State {
                     );
                 }
             }
-            UiMessage::Error {
-                error,
-                chat_id,
-                request_id,
-            } => {
+            UiMessage::Error(error) => {
                 self.connecting = false;
-                if let Some(request_id) = request_id {
-                    if self.search_request_id != Some(request_id) {
-                        return;
-                    }
-                    self.search_pending = false;
-                    self.search_request_id = None;
-                }
-                if let Some(chat_id) = chat_id {
-                    if self.open_chat != Some(chat_id) {
-                        return;
-                    }
-                    self.loading = false;
-                }
+                self.loading = false;
                 if !self.authenticated {
                     self.login_error = true;
                 }
@@ -1824,7 +1789,9 @@ impl State {
         self.emoji_recents.insert(0, emoji);
         self.emoji_recents.truncate(EMOJI_RECENTS_MAX);
         if self.persist_ui {
-            write_emoji_recents_at(&emoji_recents_path(), &self.emoji_recents);
+            if let Some(paths) = &self.paths {
+                write_emoji_recents_at(&paths.emoji_recents(), &self.emoji_recents);
+            }
         }
     }
 
@@ -2622,7 +2589,9 @@ impl State {
             let _ = self.req_tx.send(Request::GetMe);
         }
         let _ = self.req_tx.send(Request::GetSessions);
-        self.cache_bytes = Some(crate::network::cache_bytes_on_disk());
+        self.cache_bytes = Some(self.paths.as_ref().map_or(0, |p| {
+            crate::network::dir_size_bytes(&p.data())
+        }));
     }
 
     /// Closes the settings sheet (✕ or Escape).
@@ -2800,7 +2769,6 @@ impl State {
         self.search_query.clear();
         self.search_hits.clear();
         self.search_pending = false;
-        self.search_request_id = None;
         self.pending_jump_id = None;
         self.scroll_target = None;
         // Settings panel (profile/sessions inputs).
@@ -2832,7 +2800,9 @@ impl State {
             .0
             .store(self.notifications_on, Ordering::SeqCst);
         if self.persist_ui {
-            write_notifications_at(&notifications_path(), self.notifications_on);
+            if let Some(paths) = &self.paths {
+                write_notifications_at(&paths.notifications(), self.notifications_on);
+            }
         }
     }
 
@@ -3135,7 +3105,6 @@ impl State {
         self.voice_sim_started = None;
         self.open_chat = Some(id);
         if self.search_mode == Some(SearchMode::InChat) {
-            self.search_request_id = None;
             self.search_pending = false;
         }
         self.messages.clear();
@@ -3170,7 +3139,9 @@ impl State {
         self.emoji_panel_open = false;
         self.sticker_picker_open = false;
         if self.persist_ui {
-            write_last_chat_at(&last_chat_path(), Some(id));
+            if let Some(paths) = &self.paths {
+                write_last_chat_at(&paths.last_chat(), Some(id));
+            }
         }
         let _ = self.req_tx.send(Request::OpenChat { id });
         let _ = self.req_tx.send(Request::MarkRead { id });
@@ -3211,7 +3182,9 @@ impl State {
         self.emoji_panel_open = false;
         self.sticker_picker_open = false;
         if self.persist_ui {
-            write_last_chat_at(&last_chat_path(), None);
+            if let Some(paths) = &self.paths {
+                write_last_chat_at(&paths.last_chat(), None);
+            }
         }
         self.invalidate_layout();
     }
@@ -3228,7 +3201,6 @@ impl State {
         self.search_mode = Some(mode);
         self.search_hits.clear();
         self.search_pending = false;
-        self.search_request_id = None;
     }
 
     /// Closes the search UI (Escape, ✕, or after jumping to a result).
@@ -3237,7 +3209,6 @@ impl State {
         self.search_query.clear();
         self.search_hits.clear();
         self.search_pending = false;
-        self.search_request_id = None;
     }
 
     /// The search field changed: update the query and re-run (the network
@@ -3248,7 +3219,6 @@ impl State {
         if query.is_empty() {
             self.search_hits.clear();
             self.search_pending = false;
-            self.search_request_id = None;
             return;
         }
         let id = match self.search_mode {
@@ -3256,15 +3226,8 @@ impl State {
             Some(SearchMode::InChat) => self.open_chat,
             None => return,
         };
-        self.next_request_id = self.next_request_id.wrapping_add(1);
-        let request_id = self.next_request_id;
-        self.search_request_id = Some(request_id);
         self.search_pending = true;
-        let _ = self.req_tx.send(Request::Search {
-            id,
-            query,
-            request_id,
-        });
+        let _ = self.req_tx.send(Request::Search { id, query });
     }
 
     /// A result was clicked: jump to the message, or open its chat.
@@ -4363,7 +4326,6 @@ mod tests {
         state.open_search(SearchMode::InChat);
         assert!(state.search_open());
         state.search_changed("  weekend  ".into());
-        let request_id = state.search_request_id.unwrap();
 
         let reqs = drain(&mut req_rx);
         assert!(matches!(
@@ -4375,7 +4337,6 @@ mod tests {
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "weekend".into(),
-            request_id,
             hits: vec![SearchHit {
                 chat_id: 42,
                 chat_title: "Camille".into(),
@@ -4391,13 +4352,10 @@ mod tests {
         let (mut state, _) = demo_state();
         state.open_search(SearchMode::InChat);
         state.search_changed("first".into());
-        let first = state.search_request_id.unwrap();
         state.search_changed("second".into());
-        let second = state.search_request_id.unwrap();
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "first".into(),
-            request_id: first,
             hits: vec![SearchHit {
                 chat_id: 42,
                 chat_title: "Chat".into(),
@@ -4409,7 +4367,6 @@ mod tests {
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "second".into(),
-            request_id: second,
             hits: vec![],
         });
         assert!(!state.search_pending);
@@ -4428,7 +4385,6 @@ mod tests {
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "foo".into(),
-            request_id: 0,
             hits: vec![],
         });
         assert!(state.search_hits.is_empty());
@@ -4442,11 +4398,9 @@ mod tests {
 
         state.open_search(SearchMode::InChat);
         state.search_changed("incoming".into());
-        let request_id = state.search_request_id.unwrap();
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "incoming".into(),
-            request_id,
             hits: vec![SearchHit {
                 chat_id: 42,
                 chat_title: "Camille".into(),
@@ -4464,11 +4418,9 @@ mod tests {
         let (mut state, mut req_rx) = demo_state();
         state.open_search(SearchMode::Global);
         state.search_changed("ping".into());
-        let request_id = state.search_request_id.unwrap();
         state.on_message(UiMessage::SearchResults {
             id: None,
             query: "ping".into(),
-            request_id,
             hits: vec![SearchHit {
                 chat_id: 7,
                 chat_title: "Autre".into(),
@@ -4487,11 +4439,9 @@ mod tests {
         let (mut state, _) = demo_state();
         state.open_search(SearchMode::Global);
         state.search_changed("ping".into());
-        let request_id = state.search_request_id.unwrap();
         state.on_message(UiMessage::SearchResults {
             id: None,
             query: "ping".into(),
-            request_id,
             hits: vec![SearchHit {
                 chat_id: 7,
                 chat_title: "Other".into(),
@@ -4521,49 +4471,12 @@ mod tests {
     }
 
     #[test]
-    fn scoped_errors_do_not_finish_other_requests() {
-        let (mut state, _) = demo_state();
-        state.loading = true;
-        state.status = "unchanged".into();
-        state.on_message(UiMessage::Error {
-            error: "wrong chat".into(),
-            chat_id: Some(7),
-            request_id: None,
-        });
-        assert!(state.loading);
-        assert_eq!(state.status, "unchanged");
-        state.on_message(UiMessage::Error {
-            error: "history failed".into(),
-            chat_id: Some(42),
-            request_id: None,
-        });
-        assert!(!state.loading);
-        assert_eq!(state.status, "history failed");
-
-        state.open_search(SearchMode::InChat);
-        state.search_changed("first".into());
-        let first = state.search_request_id.unwrap();
-        state.search_changed("second".into());
-        state.on_message(UiMessage::Error {
-            error: "stale search".into(),
-            chat_id: Some(42),
-            request_id: Some(first),
-        });
-        assert!(state.search_pending);
-        assert_eq!(state.status, "history failed");
-    }
-
-    #[test]
     fn connecting_clears_on_dialogs_login_and_errors() {
         let (mut state, _) = demo_state();
         state.authenticated = false;
         state.on_message(UiMessage::Connecting);
         assert!(state.connecting);
-        state.on_message(UiMessage::Error {
-            error: "connect failed".into(),
-            chat_id: None,
-            request_id: None,
-        });
+        state.on_message(UiMessage::Error("connect failed".into()));
         assert!(!state.connecting);
         state.on_message(UiMessage::Connecting);
         state.on_message(UiMessage::Dialogs(vec![]));

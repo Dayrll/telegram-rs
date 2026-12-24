@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Added a persistent multi-account registry with independent runtimes, event
+  routing, sessions, media caches, QR login, clipboard uploads, drafts and UI
+  preferences for every account, plus account switching and labelled background
+  notifications. Existing single-account files and `legacy` encrypted sessions
+  migrate to a cryptographically random account id without logging out.
+
 ### Changed
 - Upgraded Grammers to the maintained Codeberg repository at Telegram schema
   layer 237, including the new session trait, update stream, and sticker model.
