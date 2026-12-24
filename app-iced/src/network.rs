@@ -3565,9 +3565,23 @@ async fn handle_request(
             };
             match result {
                 Ok(id) => {
-                    // The new chat must be resolvable before the UI opens it.
-                    let _ = refresh_dialogs(tg, ui_tx, peers, &downloads.cache).await;
-                    let _ = ui_tx.send(UiMessage::ChatCreated { id });
+                    // Opening sends OpenChat immediately, so never announce the
+                    // creation until the refreshed peer cache can resolve it.
+                    match refresh_dialogs(tg, ui_tx, peers, &downloads.cache).await {
+                        Ok(()) if peers.contains_key(&id) => {
+                            let _ = ui_tx.send(UiMessage::ChatCreated { id });
+                        }
+                        Ok(()) => {
+                            let _ = ui_tx.send(UiMessage::Error(
+                                "Chat was created, but is not available yet".to_string(),
+                            ));
+                        }
+                        Err(error) => {
+                            let _ = ui_tx.send(UiMessage::Error(format!(
+                                "Chat was created, but could not be loaded: {error}"
+                            )));
+                        }
+                    }
                 }
                 Err(e) => {
                     let _ = ui_tx.send(UiMessage::Error(format!("Could not create chat: {e}")));
