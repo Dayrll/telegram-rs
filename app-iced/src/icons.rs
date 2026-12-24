@@ -849,6 +849,7 @@ mod tests {
         assert_eq!(render_logo_rgba(0).height(), 1);
     }
 
+    #[test]
     fn read_tick_has_more_pixels_than_single_tick() {
         let mut single = canvas();
         draw_icon(&mut single, Icon::Tick { read: false }, 40.0, 40.0, 24.0, (255, 255, 255));
