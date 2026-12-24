@@ -282,7 +282,13 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                     }
                 });
                 let env = load_env(&env_path());
-                let api_id = api_id(&env).expect("API_ID");
+                let api_id = match api_id(&env) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        let _ = ui_tx.send(UiMessage::Error(error.to_string()));
+                        return;
+                    }
+                };
                 let api_hash = api_hash(&env);
                 let mut tg = match Telegram::connect(session.clone(), api_id).await {
                     Ok(tg) => tg,
