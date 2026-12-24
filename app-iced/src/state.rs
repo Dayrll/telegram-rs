@@ -930,6 +930,7 @@ impl State {
         match msg {
             UiMessage::Connecting => self.connecting = true,
             UiMessage::Dialogs(rows) => {
+                self.connecting = false;
                 self.dialogs = rows;
                 // Pre-ellipsize every list label once (see `dialog_short`), so
                 // the view can borrow them per frame instead of allocating.
@@ -1435,6 +1436,7 @@ impl State {
             }
             UiMessage::LoginOk { name } => {
                 self.authenticated = true;
+                self.connecting = false;
                 self.login_input.clear();
                 self.login_error = false;
                 self.qr_cancelled();
@@ -1493,12 +1495,29 @@ impl State {
                     );
                 }
             }
-            UiMessage::Error(e) => {
-                self.loading = false;
+            UiMessage::Error {
+                error,
+                chat_id,
+                request_id,
+            } => {
+                self.connecting = false;
+                if let Some(request_id) = request_id {
+                    if self.search_request_id != Some(request_id) {
+                        return;
+                    }
+                    self.search_pending = false;
+                    self.search_request_id = None;
+                }
+                if let Some(chat_id) = chat_id {
+                    if self.open_chat != Some(chat_id) {
+                        return;
+                    }
+                    self.loading = false;
+                }
                 if !self.authenticated {
                     self.login_error = true;
                 }
-                self.status = e;
+                self.status = error;
             }
             UiMessage::Privacy { key, preset } => self.on_privacy(key, preset),
         }
@@ -3089,6 +3108,10 @@ impl State {
         self.voice_sim = false;
         self.voice_sim_started = None;
         self.open_chat = Some(id);
+        if self.search_mode == Some(SearchMode::InChat) {
+            self.search_request_id = None;
+            self.search_pending = false;
+        }
         self.messages.clear();
         self.scroll_offset = 0.0;
         self.scroll_target = None;
@@ -4412,6 +4435,59 @@ mod tests {
         state.escape();
         assert!(!state.search_open());
         assert!(state.context_menu.is_none());
+    }
+
+    #[test]
+    fn scoped_errors_do_not_finish_other_requests() {
+        let (mut state, _) = demo_state();
+        state.loading = true;
+        state.status = "unchanged".into();
+        state.on_message(UiMessage::Error {
+            error: "wrong chat".into(),
+            chat_id: Some(7),
+            request_id: None,
+        });
+        assert!(state.loading);
+        assert_eq!(state.status, "unchanged");
+        state.on_message(UiMessage::Error {
+            error: "history failed".into(),
+            chat_id: Some(42),
+            request_id: None,
+        });
+        assert!(!state.loading);
+        assert_eq!(state.status, "history failed");
+
+        state.open_search(SearchMode::InChat);
+        state.search_changed("first".into());
+        let first = state.search_request_id.unwrap();
+        state.search_changed("second".into());
+        state.on_message(UiMessage::Error {
+            error: "stale search".into(),
+            chat_id: Some(42),
+            request_id: Some(first),
+        });
+        assert!(state.search_pending);
+        assert_eq!(state.status, "history failed");
+    }
+
+    #[test]
+    fn connecting_clears_on_dialogs_login_and_errors() {
+        let (mut state, _) = demo_state();
+        state.authenticated = false;
+        state.on_message(UiMessage::Connecting);
+        assert!(state.connecting);
+        state.on_message(UiMessage::Error {
+            error: "connect failed".into(),
+            chat_id: None,
+            request_id: None,
+        });
+        assert!(!state.connecting);
+        state.on_message(UiMessage::Connecting);
+        state.on_message(UiMessage::Dialogs(vec![]));
+        assert!(!state.connecting);
+        state.on_message(UiMessage::Connecting);
+        state.on_message(UiMessage::LoginOk { name: "Me".into() });
+        assert!(!state.connecting);
     }
 
     #[test]
