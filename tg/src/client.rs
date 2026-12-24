@@ -1482,21 +1482,38 @@ impl Telegram {
     }
 }
 
-/// Extracts the bot-api id of the chat a creation call created: the server
-/// answers with `Updates` whose `chats` vector holds exactly the new
-/// group/channel.
+/// Extracts the created chat from its own creation service update rather than
+/// assuming an arbitrary entry in the response's chat list is the new one.
 fn created_chat_id(updates: tl::enums::Updates) -> Option<i64> {
-    let tl::enums::Updates::Updates(u) = updates else {
-        return None;
+    let updates = match updates {
+        tl::enums::Updates::Updates(u) => u.updates,
+        tl::enums::Updates::Combined(u) => u.updates,
+        _ => return None,
     };
-    u.chats.into_iter().find_map(|chat| match chat {
-        tl::enums::Chat::Chat(c) => {
-            grammers_session::types::PeerId::chat(c.id)?.bot_api_dialog_id()
+    updates.into_iter().find_map(|update| {
+        let tl::enums::Update::NewMessage(tl::types::UpdateNewMessage {
+            message: tl::enums::Message::Service(service),
+            ..
+        }) = update
+        else {
+            return None;
+        };
+        if !matches!(
+            service.action,
+            tl::enums::MessageAction::ChatCreate(_)
+                | tl::enums::MessageAction::ChannelCreate(_)
+        ) {
+            return None;
         }
-        tl::enums::Chat::Channel(c) => {
-            grammers_session::types::PeerId::channel(c.id)?.bot_api_dialog_id()
+        match service.peer_id {
+            tl::enums::Peer::Chat(peer) => {
+                grammers_session::types::PeerId::chat(peer.chat_id)?.bot_api_dialog_id()
+            }
+            tl::enums::Peer::Channel(peer) => {
+                grammers_session::types::PeerId::channel(peer.channel_id)?.bot_api_dialog_id()
+            }
+            _ => None,
         }
-        _ => None,
     })
 }
 
