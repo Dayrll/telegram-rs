@@ -1147,12 +1147,18 @@ impl State {
                 if self.open_chat == Some(chat_id) {
                     for m in &mut self.topic_all_messages {
                         if m.id == msg_id {
-                            merge_reactions(&mut m.reactions, &reactions);
+                            m.reactions = reactions.clone();
+                        }
+                    }
+                    for thread in self.topic_messages.values_mut() {
+                        if let Some(m) = thread.iter_mut().find(|m| m.id == msg_id) {
+                            m.reactions = reactions.clone();
                         }
                     }
                     if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
-                        merge_reactions(&mut m.reactions, &reactions);
+                        m.reactions = reactions;
                     }
+                    self.invalidate_layout();
                 }
             }
             UiMessage::PhotoReady {
@@ -4690,6 +4696,28 @@ mod tests {
         state.schedule_custom_submit();
         assert_eq!(state.schedule_at, None);
         assert!(state.schedule_custom_edit); // editor stays open for correction
+    }
+
+    #[test]
+    fn reaction_updates_replace_the_whole_chip_list() {
+        let (mut state, _) = demo_state();
+        state.topic_all_messages = state.messages.clone();
+        state.on_message(UiMessage::MessageReactions {
+            chat_id: 42,
+            msg_id: 2,
+            reactions: vec![crate::bridge::ReactionChip {
+                emoji: "👍".into(),
+                count: 2,
+                chosen: false,
+            }],
+        });
+        state.on_message(UiMessage::MessageReactions {
+            chat_id: 42,
+            msg_id: 2,
+            reactions: vec![],
+        });
+        assert!(state.messages[1].reactions.is_empty());
+        assert!(state.topic_all_messages[1].reactions.is_empty());
     }
 
     #[test]
