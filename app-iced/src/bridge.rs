@@ -111,6 +111,8 @@ pub struct MsgRow {
     /// Token tying this optimistic row to its `SendMedia` request (progress
     /// events come back tagged with it). `None` on server-known messages.
     pub upload_token: Option<u64>,
+    /// Client-generated random id correlating a text send with its echo.
+    pub random_id: Option<i64>,
     /// True once the (outgoing) message was read by the other party.
     pub read: bool,
     /// Display name of the sender in group chats (`None` in private chats).
@@ -143,6 +145,7 @@ impl MsgRow {
             forwarded_from: None,
             uploading: None,
             upload_token: None,
+            random_id: None,
             read: false,
             sender_name: None,
             sender_id: None,
@@ -270,6 +273,7 @@ pub enum Request {
         text: String,
         reply_to: Option<i32>,
         schedule_at: Option<i64>,
+        random_id: i64,
     },
     /// Uploads and sends a file to a chat (`is_photo` picks compressed-photo
     /// vs document), optionally with a caption and as a reply. `token` ties
@@ -395,6 +399,7 @@ pub enum Request {
         id: i64,
         text: String,
         topic_root: i32,
+        random_id: i64,
     },
 }
 
@@ -424,6 +429,10 @@ pub enum UiMessage {
     NewMessage {
         chat_id: i64,
         id: i32,
+        /// Correlates an optimistic text row; `None` for other messages.
+        random_id: Option<i64>,
+        /// Correlates an optimistic media row; `None` for other messages.
+        upload_token: Option<u64>,
         text: String,
         code: Vec<CodeSpan>,
         date: i32,

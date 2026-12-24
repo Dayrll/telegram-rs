@@ -387,6 +387,7 @@ pub struct State {
     /// Monotonic token source for optimistic media sends (ties upload
     /// progress events back to their row).
     next_media_token: u64,
+    next_random_id: i64,
 
     /// Shared tray flags (open/quit) polled by the shell.
     pub tray_actions: Arc<crate::tray::TrayActions>,
@@ -634,6 +635,7 @@ impl State {
             voice_sim_started: None,
             voice_paused_path: None,
             next_media_token: 1,
+            next_random_id: 1,
             tray_actions: Arc::new(crate::tray::TrayActions::default()),
             login_step: LoginStep::Phone,
             login_input: String::new(),
@@ -983,6 +985,8 @@ impl State {
                 sender_name,
                 sender_id,
                 reactions,
+                random_id,
+                upload_token,
             } => {
                 // Open chat? Merge the message (dedupe the optimistic local
                 // send, which is tagged id=0) into the full history, then
@@ -994,6 +998,8 @@ impl State {
                     // the selected thread.
                     let row = MsgRow {
                         id,
+                        random_id,
+                        upload_token,
                         text,
                         code,
                         date,
@@ -2290,10 +2296,11 @@ impl State {
             m.reply_to_top = row.reply_to_top;
             m.forwarded_from = row.forwarded_from;
             m.uploading = None;
-        } else if let Some(i) = rows
-            .iter()
-            .position(|m| m.id == 0 && (m.text == row.text || (m.uploading.is_some() && row.out)))
-        {
+        } else if let Some(i) = rows.iter().position(|m| {
+            m.id == 0
+                && ((row.random_id.is_some() && m.random_id == row.random_id)
+                    || (row.upload_token.is_some() && m.upload_token == row.upload_token))
+        }) {
             let m = &mut rows[i];
             let optimistic = std::mem::replace(m, row);
             m.photo = optimistic.photo.or(m.photo.take());
@@ -2686,8 +2693,11 @@ impl State {
             // Optimistic local send: the id and date are unknown (incoming
             // updates will provide them). Kept in the full history and in
             // the topic-filtered view alike.
+            let random_id = self.next_random_id;
+            self.next_random_id += 1;
             let row = MsgRow {
                 reply_to,
+                random_id: Some(random_id),
                 ..MsgRow::text(0, text.clone(), 0, true)
             };
             self.topic_all_messages.push(row.clone());
@@ -2701,6 +2711,7 @@ impl State {
                         id,
                         text,
                         topic_root: root,
+                        random_id,
                     });
                 }
                 _ => {
@@ -2711,6 +2722,7 @@ impl State {
                             text,
                             reply_to,
                             schedule_at: self.schedule_at,
+                            random_id,
                         });
                     // The pending schedule (if any) is consumed by this send.
                     self.schedule_at = None;
@@ -3396,6 +3408,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         assert_eq!(state.messages.len(), 3);
@@ -3422,6 +3436,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         // The user is looking at this chat: the incoming message must be
@@ -3460,6 +3476,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         let reqs = drain(&mut req_rx);
@@ -3537,6 +3555,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         // The open chat's rows must be untouched.
@@ -3573,6 +3593,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         // The update merged with the optimistic row: no duplicate.
@@ -3674,6 +3696,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         assert_eq!(state.dialogs[0].subtitle, "ping");
@@ -3872,6 +3896,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         assert_eq!(state.messages.len(), 3, "echo merges, no duplicate");
@@ -5011,6 +5037,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
         });
         assert!(
             !state.messages.iter().any(|m| m.id == 0),
@@ -5064,6 +5092,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
         });
         let row = state
             .messages
@@ -5574,6 +5604,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: Some(1),
+            upload_token: None,
         });
         assert!(state.messages.iter().all(|m| m.id != 0), "row deduped");
         assert!(state.topic_all_messages.iter().all(|m| m.id != 0));
@@ -5641,6 +5673,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
         });
         // Recorded in the full history, kept out of the filtered view.
         assert!(state.topic_all_messages.iter().any(|m| m.id == 80));
