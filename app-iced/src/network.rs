@@ -22,6 +22,7 @@ use tg::client::{code_entities_of, Telegram};
 use tg::session::{load_secure, save_secure, FileSession};
 use tokio::sync::mpsc;
 
+use crate::accounts::{AccountId, AccountPaths};
 use crate::bridge::{
     ChatDetail, ChatKind, ChatRow, CodeSpan, DocKind, DocMeta, MsgRow, MyProfile, ParticipantRole,
     ParticipantRow, Request, SearchHit, SessionInfo, StickerMeta, StickerSetBridge, TopicRow,
@@ -158,25 +159,24 @@ pub fn dir_size_bytes(dir: &Path) -> u64 {
 }
 
 /// Size of the media cache (the `data` subdir of the app data dir).
-pub fn cache_bytes_on_disk() -> u64 {
-    dir_size_bytes(&cache_dir())
+pub fn cache_bytes_on_disk(cache: &Path) -> u64 {
+    dir_size_bytes(cache)
 }
 
 /// Wipes every subdirectory of the cache dir. The session file and the
 /// `last-chat` marker live one level up (data dir root) and are never
 /// touched; only the known media subfolders are removed.
-fn clear_cache_dirs() {
+fn clear_cache_dirs(cache: &Path) {
     for name in ["avatars", "media", "stickers", "thumbs", "demo", "paste"] {
-        let _ = std::fs::remove_dir_all(cache_dir().join(name));
+        let _ = std::fs::remove_dir_all(cache.join(name));
     }
 }
 
 /// Deletes the on-disk MTProto session (used on logout). A missing file
-fn purge_session_file() {
-    let path = session_path();
 /// already counts as signed out; any other failure must keep the UI signed in
 /// rather than claiming that local credentials were purged.
 fn purge_session_file(paths: &AccountPaths) -> std::io::Result<()> {
+    let path = paths.session();
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -830,6 +830,7 @@ async fn serve_demo(
     ui_tx: &mpsc::UnboundedSender<UiMessage>,
     req_rx: &mut mpsc::UnboundedReceiver<Request>,
     big: bool,
+    paths: &AccountPaths,
 ) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1833,22 +1834,21 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::SessionRevoked { hash });
                 }
                 Request::ClearCache => {
-                    clear_cache_dirs();
+                    clear_cache_dirs(&paths.data());
                     let _ = ui_tx.send(UiMessage::CacheCleared {
-                        bytes: cache_bytes_on_disk(),
+                        bytes: cache_bytes_on_disk(&paths.data()),
                     });
                 }
                 Request::LogOut => {
                     // Invalidate the delayed QR task before the final UI event.
                     demo_qr_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    purge_session_file();
-                    clear_cache_dirs();
                     if let Err(error) = purge_session_file(paths) {
                         let _ = ui_tx.send(UiMessage::Error(format!(
                             "Could not remove the local session: {error}"
                         )));
                         continue;
                     }
+                    clear_cache_dirs(&paths.data());
                     let _ = ui_tx.send(UiMessage::LoggedOut { server_error: None });
                     return;
                 }
@@ -2333,6 +2333,7 @@ fn authorization_user_name(authorization: &tl::enums::auth::Authorization) -> St
 /// sticker document references (for re-sending) and a concurrency cap for
 /// background MTProto transfers.
 struct Downloads {
+    cache: PathBuf,
     photos: Mutex<HashMap<(i64, i32), String>>,
     docs: Mutex<HashMap<(i64, i32), String>>,
     stickers: Mutex<HashMap<(i64, i32), String>>,
@@ -2351,8 +2352,9 @@ struct Downloads {
 }
 
 impl Downloads {
-    fn new() -> Self {
+    fn new(cache: PathBuf) -> Self {
         Self {
+            cache,
             photos: Mutex::new(HashMap::new()),
             docs: Mutex::new(HashMap::new()),
             stickers: Mutex::new(HashMap::new()),
@@ -2671,6 +2673,9 @@ async fn serve(
     req_rx: &mut mpsc::UnboundedReceiver<Request>,
     peers: &mut HashMap<i64, (String, PeerRef)>,
     notify_pref: &NotifyPref,
+    paths: &AccountPaths,
+    account: AccountId,
+    notification_view: Arc<NotificationView>,
 ) {
     let mut updates = match tg
         .client()
@@ -2689,7 +2694,7 @@ async fn serve(
     };
 
     let tg = Arc::new(tg);
-    let downloads = Arc::new(Downloads::new());
+    let downloads = Arc::new(Downloads::new(paths.data()));
     for (chat_id, (_, peer_ref)) in peers.iter() {
         spawn_avatar(
             tg.clone(),
@@ -2875,14 +2880,13 @@ async fn serve(
     // No transfer, upload, periodic save or update may outlive local logout.
     downloads.shutdown().await;
     tg.shutdown().await;
-    purge_session_file();
-    clear_cache_dirs();
     if let Err(error) = purge_session_file(paths) {
         let _ = ui_tx.send(UiMessage::Error(format!(
             "Could not remove the local session: {error}"
         )));
         return;
     }
+    clear_cache_dirs(&paths.data());
     let _ = ui_tx.send(UiMessage::LoggedOut { server_error });
 }
 
@@ -3656,9 +3660,8 @@ async fn handle_request(
             }
         }
         Request::ClearCache => {
-            clear_cache_dirs();
             let _ = ui_tx.send(UiMessage::CacheCleared {
-                bytes: cache_bytes_on_disk(),
+                bytes: cache_bytes_on_disk(&downloads.cache),
             });
         }
         // Logout is intercepted by `serve` so it can stop tasks and the runner.
