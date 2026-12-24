@@ -2356,7 +2356,19 @@ impl State {
             m.sticker_path = optimistic.sticker_path;
             m.uploading = None;
         } else {
-            rows.push(row);
+            // Pending local rows have no server timestamp and stay at the
+            // bottom. Server rows insert by their chronological key rather
+            // than assuming every live event is newer than loaded history.
+            let pos = rows.iter().position(|m| {
+                if row.id == 0 {
+                    false
+                } else if m.id == 0 {
+                    true
+                } else {
+                    (row.date, row.id) < (m.date, m.id)
+                }
+            });
+            rows.insert(pos.unwrap_or(rows.len()), row);
         }
     }
 
@@ -3483,6 +3495,17 @@ mod tests {
     }
 
     #[test]
+    fn live_messages_insert_in_chronological_order() {
+        let (mut state, _) = demo_state();
+        state.messages.push(MsgRow::text(0, "pending", 0, true));
+        State::merge_new_message(&mut state.messages, MsgRow::text(3, "middle", 150, false));
+        assert_eq!(
+            state.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 3, 2, 0]
+        );
+    }
+
+    #[test]
     fn new_message_appends_and_clears_typing() {
         let (mut state, _) = demo_state();
         state.typing = true;
@@ -3677,7 +3700,7 @@ mod tests {
             id: 777,
             text: "hello".into(),
             code: vec![],
-            date: 0,
+            date: 300,
             out: true,
             photo: None,
             doc: None,
