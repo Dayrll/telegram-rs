@@ -2824,9 +2824,7 @@ async fn serve(
             }
         }
 
-        if let Ok(Ok(update)) =
-            tokio::time::timeout(std::time::Duration::from_millis(200), updates.next()).await
-        {
+        let mut dispatch = |update| {
             if started.elapsed() >= grace {
                 // Startup grace suppresses only desktop notifications; every
                 // update must still reach state or reconnect history is lost.
@@ -2854,6 +2852,14 @@ async fn serve(
                 }
             }
             handle_update(ui_tx, update, peers);
+        };
+        if let Ok(Ok(update)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), updates.next()).await
+        {
+            dispatch(update);
+        }
+        while let Ok(update) = updates.try_recv() {
+            dispatch(update);
         }
     }
 
