@@ -687,8 +687,11 @@ fn draw_icon(pixmap: &mut Pixmap, kind: Icon, cx: f32, cy: f32, size: f32, color
 
 /// Renders an icon into a `Pixmap` and returns its size (in pixels).
 fn render(kind: Icon, color: (u8, u8, u8), px: u32) -> (Pixmap, u32) {
+    // Tiny-skia has no zero-sized pixmaps. Keep the public logo renderer
+    // total as well: a zero request produces the smallest valid surface.
+    let px = px.max(1);
     let size = px as f32;
-    let mut pixmap = Pixmap::new(px, px).expect("icon pixmap");
+    let mut pixmap = Pixmap::new(px, px).expect("nonzero icon pixmap");
     draw_icon(&mut pixmap, kind, size / 2.0, size / 2.0, size, color);
     (pixmap, px)
 }
@@ -697,6 +700,30 @@ fn render(kind: Icon, color: (u8, u8, u8), px: u32) -> (Pixmap, u32) {
 /// pixmap — used by the tray (`ksni::Icon`) and any other embedder.
 pub fn render_logo_rgba(px: u32) -> Pixmap {
     render(Icon::Logo, crate::theme::ACCENT(), px).0
+}
+
+/// Converts tiny-skia's premultiplied RGBA storage to the straight-alpha RGBA
+/// expected by iced image handles and window icons.
+pub(crate) fn straight_rgba(pixmap: &Pixmap) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(pixmap.data().len());
+    for pixel in pixmap.data().chunks_exact(4) {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 {
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        for &channel in &pixel[..3] {
+            let channel = u32::from(channel);
+            let straight = if alpha == 255 {
+                channel
+            } else {
+                ((channel * 255 + alpha / 2) / alpha).min(255)
+            };
+            rgba.push(straight as u8);
+        }
+        rgba.push(alpha as u8);
+    }
+    rgba
 }
 
 /// Builds an `Element` drawing the given icon, `px` logical size.
@@ -712,6 +739,9 @@ pub fn icon<'a, M>(kind: Icon, color: (u8, u8, u8), px: f32) -> iced::Element<'a
 where
     M: 'a,
 {
+    if !px.is_finite() || px <= 0.0 {
+        return iced::widget::Space::new().width(0.0).height(0.0).into();
+    }
     let physical = (px * 2.0).ceil() as u32;
     let handle = cached_handle(kind, color, physical);
     image(handle)
@@ -733,7 +763,7 @@ fn cached_handle(kind: Icon, color: (u8, u8, u8), physical: u32) -> image::Handl
     }
 
     let (pixmap, size) = render(kind, color, physical);
-    let handle = image::Handle::from_rgba(size, size, pixmap.data().to_vec());
+    let handle = image::Handle::from_rgba(size, size, straight_rgba(&pixmap));
     if let Ok(mut c) = cache.lock() {
         c.insert(key, handle.clone());
     }
@@ -796,6 +826,27 @@ mod tests {
             draw_icon(&mut c, kind, 40.0, 40.0, 24.0, (255, 255, 255));
             assert!(painted(&c) > 20, "{kind:?} painted too little");
         }
+    }
+
+    #[test]
+    fn converts_premultiplied_pixels_to_straight_rgba() {
+        let mut pixmap = Pixmap::new(2, 1).unwrap();
+        pixmap.data_mut().copy_from_slice(&[128, 64, 32, 128, 1, 2, 3, 0]);
+        assert_eq!(
+            straight_rgba(&pixmap),
+            vec![255, 128, 64, 128, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn invalid_icon_sizes_do_not_rasterize_or_panic() {
+        for px in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let element = icon::<()>(Icon::Logo, (255, 255, 255), px);
+            assert_eq!(element.as_widget().size_hint().width, Length::Fixed(0.0));
+            assert_eq!(element.as_widget().size_hint().height, Length::Fixed(0.0));
+        }
+        assert_eq!(render_logo_rgba(0).width(), 1);
+        assert_eq!(render_logo_rgba(0).height(), 1);
     }
 
     #[test]

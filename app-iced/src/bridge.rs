@@ -79,6 +79,8 @@ pub struct MsgRow {
     pub text: String,
     /// `code`/`pre` formatting spans (byte offsets into `text`), if any.
     pub code: Vec<CodeSpan>,
+    /// Premium custom emoji documents and their UTF-8 spans in `text`.
+    pub custom_emoji: Vec<tg::custom_emoji::CustomEmojiEntity>,
     /// Unix timestamp of the message.
     pub date: i32,
     /// True if the message was sent by us.
@@ -111,6 +113,8 @@ pub struct MsgRow {
     /// Token tying this optimistic row to its `SendMedia` request (progress
     /// events come back tagged with it). `None` on server-known messages.
     pub upload_token: Option<u64>,
+    /// Client-generated random id correlating a text send with its echo.
+    pub random_id: Option<i64>,
     /// True once the (outgoing) message was read by the other party.
     pub read: bool,
     /// Display name of the sender in group chats (`None` in private chats).
@@ -130,6 +134,7 @@ impl MsgRow {
             id,
             text: text.into(),
             code: vec![],
+            custom_emoji: vec![],
             date,
             out,
             photo: None,
@@ -143,6 +148,7 @@ impl MsgRow {
             forwarded_from: None,
             uploading: None,
             upload_token: None,
+            random_id: None,
             read: false,
             sender_name: None,
             sender_id: None,
@@ -254,6 +260,14 @@ pub struct SessionInfo {
     pub hash: i64,
 }
 
+/// A network event routed to exactly one account. Chat ids are only unique
+/// within an account, so the account id is part of every UI event.
+#[derive(Debug, Clone)]
+pub struct AccountEvent {
+    pub account: crate::accounts::AccountId,
+    pub message: UiMessage,
+}
+
 /// Request sent by the UI to the network.
 #[derive(Debug, Clone)]
 pub enum Request {
@@ -270,6 +284,7 @@ pub enum Request {
         text: String,
         reply_to: Option<i32>,
         schedule_at: Option<i64>,
+        random_id: i64,
     },
     /// Uploads and sends a file to a chat (`is_photo` picks compressed-photo
     /// vs document), optionally with a caption and as a reply. `token` ties
@@ -340,12 +355,18 @@ pub enum Request {
         id: i64,
         doc_id: i64,
         access_hash: i64,
+        random_id: i64,
     },
     /// Lists the installed sticker packs (picker panel).
     GetStickerSets,
     /// Searches messages (`id: None` = global, `Some` = that chat). The
     /// network layer throttles re-runs so typing doesn't flood MTProto.
-    Search { id: Option<i64>, query: String },
+    /// `request_id` distinguishes successive queries with identical text.
+    Search {
+        id: Option<i64>,
+        query: String,
+        request_id: u64,
+    },
     /// Login step 1: request the SMS/call verification code for a phone.
     LoginPhone { phone: String },
     /// Login step 2: submit the received code.
@@ -395,6 +416,7 @@ pub enum Request {
         id: i64,
         text: String,
         topic_root: i32,
+        random_id: i64,
     },
 }
 
@@ -424,8 +446,13 @@ pub enum UiMessage {
     NewMessage {
         chat_id: i64,
         id: i32,
+        /// Correlates an optimistic text row; `None` for other messages.
+        random_id: Option<i64>,
+        /// Correlates an optimistic media row; `None` for other messages.
+        upload_token: Option<u64>,
         text: String,
         code: Vec<CodeSpan>,
+        custom_emoji: Vec<tg::custom_emoji::CustomEmojiEntity>,
         date: i32,
         out: bool,
         photo: Option<(u32, u32)>,
@@ -452,6 +479,7 @@ pub enum UiMessage {
         id: i32,
         text: String,
         code: Vec<CodeSpan>,
+        custom_emoji: Vec<tg::custom_emoji::CustomEmojiEntity>,
         date: i32,
     },
     /// A photo thumbnail was downloaded (path = on-disk location).
@@ -475,13 +503,19 @@ pub enum UiMessage {
     },
     /// A picker thumbnail was downloaded (`doc_id` keys it; path = location).
     StickerThumbReady { doc_id: i64, path: Option<String> },
+    /// A custom emoji document was downloaded into this account's cache.
+    CustomEmojiReady {
+        document_id: i64,
+        path: std::path::PathBuf,
+    },
     /// The installed sticker packs arrived (picker panel data).
     StickerSets(Vec<StickerSetBridge>),
-    /// Search results for `query`; `id` mirrors the `Request::Search` that
-    /// produced them (`None` = global results).
+    /// Search results for `query`; `id` and `request_id` mirror the
+    /// `Request::Search` that produced them (`id: None` = global results).
     SearchResults {
         id: Option<i64>,
         query: String,
+        request_id: u64,
         hits: Vec<SearchHit>,
     },
     /// Progress of an optimistic media upload (token = the request's token,
@@ -493,6 +527,8 @@ pub enum UiMessage {
     },
     /// The media upload finished; the server echo will replace the row.
     UploadDone { chat_id: i64, token: u64 },
+    /// The media upload failed; its optimistic row must not look sent.
+    UploadFailed { chat_id: i64, token: u64 },
     /// A chat was marked read (server-side), so the local badge can clear.
     ChatRead { id: i64 },
     /// Another device read a chat: sync its unread badge.
@@ -506,12 +542,15 @@ pub enum UiMessage {
     AvatarReady { chat_id: i64, path: Option<String> },
     /// Detailed info of a chat arrived (info panel).
     ChatInfo(ChatDetail),
-    /// The member list of the open group/channel arrived.
-    Participants(Vec<ParticipantRow>),
-    /// A member was removed from the open chat server-side.
-    ParticipantKicked { user_id: i64 },
-    /// Some messages were deleted live (in the open chat).
-    MessageDeleted { ids: Vec<i32> },
+    /// A group/channel member list arrived.
+    Participants {
+        chat_id: i64,
+        rows: Vec<ParticipantRow>,
+    },
+    /// A member was removed from a chat server-side.
+    ParticipantKicked { chat_id: i64, user_id: i64 },
+    /// Some messages were deleted live in `chat_id`.
+    MessageDeleted { chat_id: i64, ids: Vec<i32> },
     /// The open chat's pinned message changed (`None` = no pin left).
     PinnedMessage { chat_id: i64, msg_id: Option<i32> },
     /// A group/channel was just created (id = the new chat); the refreshed
@@ -539,8 +578,9 @@ pub enum UiMessage {
     SessionRevoked { hash: i64 },
     /// The media cache was wiped; `bytes` = the remaining cache size.
     CacheCleared { bytes: u64 },
-    /// The session was logged out: the UI resets to the sign-in screen.
-    LoggedOut,
+    /// The session was logged out locally. A server revocation failure is
+    /// shown separately and never prevents the local credentials being purged.
+    LoggedOut { server_error: Option<String> },
     /// A member of the open chat changed server-side (promoted, demoted,
     /// banned or removed); the UI re-requests the participant list.
     MemberUpdated { chat_id: i64, user_id: i64 },
@@ -557,8 +597,13 @@ pub enum UiMessage {
     /// A forum topic was created server-side; the refreshed topic list was
     /// sent right before it (`Topics`).
     TopicCreated { chat_id: i64, topic: TopicRow },
-    /// Error to display (status).
-    Error(String),
+    /// Error to display (status). Chat- and request-scoped failures are
+    /// ignored after their conversation/request is no longer active.
+    Error {
+        error: String,
+        chat_id: Option<i64>,
+        request_id: Option<u64>,
+    },
     /// A privacy key's current policy was fetched (`account.getPrivacy`).
     Privacy {
         key: tg::privacy::PrivacyKey,

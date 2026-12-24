@@ -1,0 +1,13 @@
+[Unit]
+Description=Telegram RS notification daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/telegram-rs-notifyd
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

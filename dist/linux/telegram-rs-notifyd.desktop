@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Telegram RS Notifications
+Comment=Telegram RS background notification daemon
+Exec=/usr/bin/telegram-rs-notifyd
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

@@ -7,7 +7,10 @@
 //! A library target (`app_iced`) is exposed so the `benches/frame.rs`
 //! performance harness can drive the exact same view code headlessly.
 
+pub mod accounts;
+mod animated;
 pub mod audio;
+mod custom_emoji;
 pub mod bridge;
 pub mod emoji;
 pub mod icons;
@@ -24,7 +27,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Length, Task};
 
-use bridge::{ChatKind, ChatRow, CodeSpan, MsgRow, Request, UiMessage};
+use accounts::{AccountId, AccountPaths, AccountRegistry};
+use bridge::{AccountEvent, ChatKind, ChatRow, CodeSpan, MsgRow, Request, UiMessage};
 use icons::{icon, Icon};
 use state::{LoginStep, QrStage, SearchMode, State};
 
@@ -48,16 +52,50 @@ pub fn looks_like_image(path: &str) -> bool {
     tg::client::is_image(std::path::Path::new(path))
 }
 
+/// Writes clipboard bytes into the application's private cache. Exclusive
+/// creation prevents symlink clobbering; the network runtime removes the file
+/// after the upload finishes or fails.
+fn write_clipboard_temp(cache: &std::path::Path, ext: &str, bytes: &[u8]) -> Option<String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let dir = cache.join("paste");
+    tg::secure_fs::ensure_private_dir(&dir).ok()?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    for _ in 0..32 {
+        let path = dir.join(format!(
+            "paste-{}-{nonce}-{}.{ext}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = match tg::secure_fs::create_private_file(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        if file.write_all(bytes).is_ok() {
+            return Some(path.to_string_lossy().into_owned());
+        }
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    None
+}
+
 /// Ctrl+V paste: read an image off the system clipboard (if one is there),
-/// write it to a temp PNG, and hand the path back for the normal media-send
-/// path. Returns `None` when the clipboard holds text instead of an image.
-fn paste_clipboard_image() -> Option<String> {
+/// write it to a private cache file, and hand the path back for the normal
+/// media-send path. Returns `None` when the clipboard holds text.
+fn paste_clipboard_image(cache: &std::path::Path) -> Option<String> {
     // Try the native Wayland clipboard first (wl-paste), then fall back to
     // arboard for X11/Windows/macOS. arboard's own Wayland support only works
     // on wlroots compositors; wl-paste works on every compositor.
     #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        if let Some(path) = paste_via_wl_paste() {
+        if let Some(path) = paste_via_wl_paste(cache) {
             return Some(path);
         }
     }
@@ -72,19 +110,14 @@ fn paste_clipboard_image() -> Option<String> {
     ::image_codec::DynamicImage::ImageRgba8(rgba)
         .write_to(&mut std::io::Cursor::new(&mut buf), ::image_codec::ImageFormat::Png)
         .ok()?;
-    let path = std::env::temp_dir().join(format!(
-        "telegram-rs-paste-{}.png",
-        std::process::id()
-    ));
-    std::fs::write(&path, buf).ok()?;
-    Some(path.to_string_lossy().into_owned())
+    write_clipboard_temp(cache, "png", &buf)
 }
 
 /// Reads an image from the Wayland clipboard via the `wl-paste` CLI
 /// (part of wl-clipboard). Returns a temp PNG path, or `None` if the
 /// clipboard holds no image or wl-paste isn't available.
 #[cfg(target_os = "linux")]
-fn paste_via_wl_paste() -> Option<String> {
+fn paste_via_wl_paste(cache: &std::path::Path) -> Option<String> {
     use std::process::Command;
     // Confirm there is an image offered, not just text.
     let types = Command::new("wl-paste").arg("--list-types").output().ok()?;
@@ -94,17 +127,12 @@ fn paste_via_wl_paste() -> Option<String> {
     let types = String::from_utf8_lossy(&types.stdout);
     // Use the exact advertised image mime instead of assuming `image/png`:
     // hardcoding png made JPEG/WebP clips silently fail on Wayland.
-    let pid = std::process::id();
     let sub = types
         .split_whitespace()
         .map(|t| t.strip_prefix("image/"))
         .flatten()
         .find(|s| matches!(*s, "png" | "jpeg" | "jpg" | "webp" | "gif" | "bmp"))?;
     let ext = if sub == "jpeg" { "jpg" } else { sub };
-    let path = std::env::temp_dir().join(format!(
-        "telegram-rs-paste-{}.{ext}",
-        pid
-    ));
     let out = Command::new("wl-paste")
         .arg("-t")
         .arg(format!("image/{sub}"))
@@ -114,8 +142,7 @@ fn paste_via_wl_paste() -> Option<String> {
     if !out.status.success() || out.stdout.is_empty() {
         return None;
     }
-    std::fs::write(&path, &out.stdout).ok()?;
-    Some(path.to_string_lossy().into_owned())
+    write_clipboard_temp(cache, ext, &out.stdout)
 }
 
 /// Characters that terminate an inline URL (whitespace + closing
@@ -303,10 +330,37 @@ fn code_font() -> iced::Font {
 /// inline `code` spans inside the surrounding text are styled monospaced.
 /// `WordOrGlyph` wrapping: a word longer than the bubble (a long URL) breaks
 /// at glyph level instead of overflowing.
-fn message_body<'a>(t: &'a str, code: &'a [CodeSpan]) -> Element<'a> {
-    // Split the text around `pre` (block) entities into alternating
-    // text / block parts (byte ranges relative to `t`).
-    let mut parts: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+fn message_body<'a>(
+    t: &'a str,
+    code: &'a [CodeSpan],
+    custom: &'a [tg::custom_emoji::CustomEmojiEntity],
+    state: &'a State,
+) -> Element<'a> {
+    if !custom.is_empty() {
+        return custom_emoji::render(t, custom, |id| state.custom_emoji_path(id));
+    }
+    let parts = message_body_parts(t, code);
+    match parts.as_slice() {
+        [] => inline_body(t, local_code(code, &(0..t.len()))),
+        [(r, true)] => code_block(lang_of(code, r), &t[r.clone()]),
+        [(r, false)] => inline_body(&t[r.clone()], local_code(code, r)),
+        _ => {
+            let mut col: iced::widget::Column<'a, Message> = column![].spacing(6);
+            for (r, is_block) in parts {
+                col = if is_block {
+                    col.push(code_block(lang_of(code, &r), &t[r.clone()]))
+                } else {
+                    col.push(inline_body(&t[r.clone()], local_code(code, &r)))
+                };
+            }
+            col.into()
+        }
+    }
+}
+
+/// Splits text around valid `pre` entities into alternating inline/block parts.
+fn message_body_parts(t: &str, code: &[CodeSpan]) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut parts = Vec::new();
     let mut cursor = 0usize;
     for c in code {
         if c.block.is_none() {
@@ -324,23 +378,7 @@ fn message_body<'a>(t: &'a str, code: &'a [CodeSpan]) -> Element<'a> {
     if cursor < t.len() {
         parts.push((cursor..t.len(), false));
     }
-
-    match parts.as_slice() {
-        [] => inline_body(t, local_code(code, &(0..t.len()))),
-        [(r, true)] => code_block(lang_of(code, r), &t[r.clone()]),
-        [(r, false)] => inline_body(&t[r.clone()], local_code(code, r)),
-        _ => {
-            let mut col: iced::widget::Column<'a, Message> = column![].spacing(6);
-            for (r, is_block) in parts {
-                col = if is_block {
-                    col.push(code_block(lang_of(code, &r), &t[r.clone()]))
-                } else {
-                    col.push(inline_body(&t[r.clone()], local_code(code, &r)))
-                };
-            }
-            col.into()
-        }
-    }
+    parts
 }
 
 /// A text-only message body (possibly with inline `code` spans styled
@@ -421,11 +459,200 @@ fn lang_of<'a>(code: &'a [CodeSpan], range: &std::ops::Range<usize>) -> Option<&
         .filter(|l| !l.is_empty())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AccountOptions {
+    demo: bool,
+    open_first: bool,
+    big: bool,
+    perf: bool,
+    continuous: bool,
+    scroll_perf: f32,
+}
+
+/// One signed-in (or signing-in) identity and its independent network feed.
+#[derive(Debug)]
+pub struct AccountState {
+    pub id: AccountId,
+    pub label: String,
+    pub state: State,
+    pub network: network::NetworkHandle,
+}
+
+/// Application shell: all account runtimes stay alive while only the active
+/// account's model is rendered and receives local UI commands.
+#[derive(Debug)]
+pub struct AppState {
+    root: std::path::PathBuf,
+    registry: AccountRegistry,
+    accounts: HashMap<AccountId, AccountState>,
+    options: AccountOptions,
+    notification_view: std::sync::Arc<network::NotificationView>,
+    tray_actions: std::sync::Arc<tray::TrayActions>,
+    notice: Option<String>,
+    scroll_perf: Option<ScrollPerf>,
+}
+
+#[derive(Debug)]
+struct ScrollPerf {
+    started: std::time::Instant,
+    last: std::time::Instant,
+    phase: f32,
+}
+
+impl AppState {
+    fn load() -> Self {
+        let arg = |name: &str| std::env::args().any(|a| a == name);
+        let options = AccountOptions {
+            demo: arg("--demo"),
+            open_first: arg("--open-first"),
+            big: arg("--demo-big"),
+            perf: arg("--perf"),
+            continuous: arg("--continuous"),
+            scroll_perf: std::env::args()
+                .find_map(|a| a.strip_prefix("--scroll-perf=")?.parse::<f32>().ok())
+                .unwrap_or(0.0),
+        };
+        let root = network::data_dir();
+        let (registry, mut notice) = match AccountRegistry::load(&root) {
+            Ok(registry) => (registry, None),
+            Err(error) => (
+                AccountRegistry::default(),
+                Some(format!("Could not load the account registry: {error}")),
+            ),
+        };
+        let tray_actions = std::sync::Arc::new(tray::TrayActions::default());
+        tray::start(tray_actions.clone());
+        let notification_view = std::sync::Arc::new(network::NotificationView::default());
+        let mut app = Self {
+            root,
+            registry,
+            accounts: HashMap::new(),
+            options,
+            notification_view,
+            tray_actions,
+            notice: notice.take(),
+            scroll_perf: None,
+        };
+        if app.notice.is_none() && app.options.demo && app.registry.order().is_empty() {
+            if let Err(error) = app.add_account() {
+                app.notice = Some(format!("Could not create the demo account: {error}"));
+            }
+        }
+        let ids = app.registry.order().to_vec();
+        for id in ids {
+            if app.accounts.contains_key(&id) {
+                continue;
+            }
+            match app.spawn_account(id) {
+                Ok(account) => {
+                    app.accounts.insert(id, account);
+                }
+                Err(error) => app.notice = Some(format!("Could not open account {id}: {error}")),
+            }
+        }
+        app.sync_active();
+        app
+    }
+
+    fn spawn_account(&self, id: AccountId) -> std::io::Result<AccountState> {
+        let paths = self.registry.paths(&self.root, id).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "account is not registered")
+        })?;
+        let notify = std::sync::Arc::new(network::NotifyPref::default());
+        let network = network::spawn_network(
+            id,
+            paths.clone(),
+            self.options.demo,
+            self.options.big,
+            notify.clone(),
+            self.notification_view.clone(),
+        );
+        let mut state = State::new(network.req_tx.clone()).with_account_paths(paths);
+        state.tray_actions = self.tray_actions.clone();
+        state.notify_pref = notify;
+        let state = state
+            .with_auto_open_first(self.options.open_first || self.options.demo)
+            .with_persist_ui(!self.options.demo)
+            .with_perf(self.options.perf)
+            .with_continuous(self.options.continuous)
+            .with_scroll_perf(self.options.scroll_perf);
+        let label = format!("Account {id}");
+        self.notification_view.set_label(id, label.clone());
+        Ok(AccountState {
+            id,
+            label,
+            state,
+            network,
+        })
+    }
+
+    fn add_account(&mut self) -> std::io::Result<()> {
+        let id = self.registry.add(&self.root)?;
+        self.registry.set_active(&self.root, id)?;
+        let account = self.spawn_account(id)?;
+        self.accounts.insert(id, account);
+        self.sync_active();
+        Ok(())
+    }
+
+    fn switch_account(&mut self, id: AccountId) {
+        if !self.accounts.contains_key(&id) {
+            return;
+        }
+        match self.registry.set_active(&self.root, id) {
+            Ok(()) => {
+                self.notice = None;
+                self.sync_active();
+            }
+            Err(error) => self.notice = Some(format!("Could not switch accounts: {error}")),
+        }
+    }
+
+    fn active(&self) -> Option<&AccountState> {
+        self.registry.active().and_then(|id| self.accounts.get(&id))
+    }
+
+    fn active_mut(&mut self) -> Option<&mut AccountState> {
+        let id = self.registry.active()?;
+        self.accounts.get_mut(&id)
+    }
+
+    fn sync_active(&self) {
+        let active = self.active();
+        self.notification_view.set_active(active.map(|account| account.id));
+        self.notification_view
+            .set_open_chat(active.and_then(|account| account.state.open_chat));
+        if let Some(account) = active {
+            crate::theme::set_mode(account.state.theme_mode);
+        }
+    }
+
+    fn remove_logged_out(&mut self, id: AccountId, server_error: Option<String>) {
+        match self.registry.remove(&self.root, id) {
+            Ok(_) => {
+                self.accounts.remove(&id);
+                self.notice = server_error.map(|error| {
+                    format!("Signed out locally, but server session revocation failed: {error}")
+                });
+                self.sync_active();
+            }
+            Err(error) => {
+                if let Some(account) = self.accounts.get_mut(&id) {
+                    account.state.on_message(UiMessage::LoggedOut { server_error });
+                }
+                self.notice = Some(format!("Signed out, but could not update the registry: {error}"));
+            }
+        }
+    }
+}
+
 /// UI → application messages.
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// A message from the network runtime.
-    Ui(UiMessage),
+    /// A message from one account's network runtime.
+    Ui(AccountEvent),
+    SwitchAccount(AccountId),
+    AddAccount,
     /// A chat row was clicked.
     OpenChat(i64),
     /// Go back from the chat to the list.
@@ -515,8 +742,8 @@ pub enum Message {
     AttachFile,
     /// Ctrl+V: paste an image from the clipboard (screenshots, copied files).
     PasteImage,
-    /// The file dialog returned a path (None = cancelled).
-    FilePicked(Option<String>),
+    /// The file dialog/clipboard returned a path for one account (None = cancelled).
+    FilePicked(AccountId, Option<String>),
     /// The sticker button was pressed: toggle the picker panel.
     ToggleStickerPicker,
     /// A sticker thumbnail was clicked in the picker: `(set index, doc index)`.
@@ -591,8 +818,8 @@ pub enum Message {
     },
     /// Periodic tick while a voice note is playing (progress + completion).
     VoiceTick,
-    /// The voice progress slider was moved: seek to `f32` seconds.
-    VoiceSeek(f32),
+    /// A voice progress slider was moved: seek its own message to `secs`.
+    VoiceSeek { msg_id: i32, secs: f32 },
     /// A link inside a message was clicked: open it in the system browser.
     OpenUrl(String),
     /// Composer text changed.
@@ -628,6 +855,10 @@ pub enum Message {
     PerfTick,
     /// Continuous-redraw tick (see `--continuous`): only asks for a redraw.
     PerfTickC,
+    /// Advances visible animated stickers and custom emoji.
+    AnimationTick,
+    /// Polls tray actions even while no window or network events are arriving.
+    TrayTick,
     // -----------------------------------------------------------------
     // Forum topics (chips bar of forum supergroups)
     // -----------------------------------------------------------------
@@ -643,40 +874,114 @@ pub enum Message {
     TopicCreateCancel,
 }
 
-fn boot() -> (State, Task<Message>) {
-    let demo = std::env::args().any(|a| a == "--demo");
-    let open_first = std::env::args().any(|a| a == "--open-first");
-    let big = std::env::args().any(|a| a == "--demo-big");
-    let perf = std::env::args().any(|a| a == "--perf");
-    let continuous = std::env::args().any(|a| a == "--continuous");
-    let scroll_perf = std::env::args()
-        .find_map(|a| {
-            a.strip_prefix("--scroll-perf=")
-                .and_then(|v| v.parse::<f32>().ok())
-        })
-        .unwrap_or(0.0);
-    // Shared notifications preference: the panel flips it, the network
-    // runtime consults it (same wiring pattern as the tray flags).
-    let notify_pref = std::sync::Arc::new(network::NotifyPref::default());
-    let req_tx = network::spawn_network(demo, big, notify_pref.clone());
-    // System tray: best-effort (silent no-op without a StatusNotifier host).
-    let tray_actions = std::sync::Arc::new(tray::TrayActions::default());
-    tray::start(tray_actions.clone());
-    let mut state = State::new(req_tx);
-    state.tray_actions = tray_actions;
-    state.notify_pref = notify_pref;
-    let state = state
-        .with_auto_open_first(open_first || demo)
-        .with_persist_ui(!demo)
-        .with_perf(perf)
-        .with_continuous(continuous)
-        .with_scroll_perf(scroll_perf);
-    (state, Task::none())
+fn boot() -> (AppState, Task<Message>) {
+    (AppState::load(), Task::none())
 }
 
-fn update(state: &mut State, msg: Message) -> Task<Message> {
+fn update(app: &mut AppState, msg: Message) -> Task<Message> {
     match msg {
-        Message::Ui(ui) => {
+        Message::PerfTick if app.options.scroll_perf > 0.0 => {
+            return advance_scroll_perf(app);
+        }
+        Message::TrayTick => {
+            if app.tray_actions.quit.swap(false, Ordering::SeqCst) {
+                return iced::exit();
+            }
+            if app.tray_actions.open.swap(false, Ordering::SeqCst) {
+                return iced::window::latest().and_then(|id| {
+                    iced::window::set_mode(id, iced::window::Mode::Windowed)
+                        .chain(iced::window::gain_focus(id))
+                });
+            }
+            return Task::none();
+        }
+        Message::SwitchAccount(id) => {
+            app.switch_account(id);
+            return Task::none();
+        }
+        Message::AddAccount => {
+            if app.notice.as_ref().is_some_and(|n| n.starts_with("Could not load the account registry")) {
+                return Task::none();
+            }
+            match app.add_account() {
+                Ok(()) => app.notice = None,
+                Err(error) => app.notice = Some(format!("Could not add an account: {error}")),
+            }
+            return Task::none();
+        }
+        Message::AttachFile => {
+            let Some(id) = app.registry.active() else {
+                return Task::none();
+            };
+            return iced::Task::future(async move {
+                let picked = rfd::AsyncFileDialog::new()
+                    .set_title("Send a file")
+                    .pick_file()
+                    .await
+                    .map(|f| f.path().to_string_lossy().into_owned());
+                Message::FilePicked(id, picked)
+            });
+        }
+        Message::PasteImage => {
+            let Some(account) = app.active() else {
+                return Task::none();
+            };
+            let id = account.id;
+            let cache = account.state.paths.as_ref().map(AccountPaths::data);
+            return iced::Task::future(async move {
+                Message::FilePicked(id, cache.and_then(|cache| paste_clipboard_image(&cache)))
+            });
+        }
+        Message::FilePicked(id, path) => {
+            let Some(account) = app.accounts.get_mut(&id) else {
+                return Task::none();
+            };
+            return update_account(&mut account.state, Message::FilePicked(id, path));
+        }
+        Message::Ui(event) => {
+            let id = event.account;
+            if let UiMessage::LoggedOut { server_error } = &event.message {
+                app.remove_logged_out(id, server_error.clone());
+                return Task::none();
+            }
+            let label = match &event.message {
+                UiMessage::LoginOk { name } if !name.trim().is_empty() => Some(name.clone()),
+                UiMessage::MyProfile(profile) if !profile.name.trim().is_empty() => {
+                    Some(profile.name.clone())
+                }
+                _ => None,
+            };
+            let task = match app.accounts.get_mut(&id) {
+                Some(account) => {
+                    if let Some(label) = label {
+                        account.label = label.clone();
+                        app.notification_view.set_label(id, label);
+                    }
+                    update_account(&mut account.state, Message::Ui(event))
+                }
+                None => Task::none(),
+            };
+            app.sync_active();
+            return task;
+        }
+        _ => {}
+    }
+    let Some(account) = app.active_mut() else {
+        return Task::none();
+    };
+    let task = update_account(&mut account.state, msg);
+    app.sync_active();
+    task
+}
+
+fn update_account(state: &mut State, msg: Message) -> Task<Message> {
+    match msg {
+        Message::Ui(event) => {
+            if matches!(event.message, UiMessage::CacheCleared { .. }) {
+                clear_avatar_cache();
+                animated::clear_cache();
+            }
+            let ui = event.message;
             // Once the dialog list arrives: re-open the last-used chat when
             // one was persisted, else fall back to "open the first chat".
             if matches!(ui, UiMessage::Dialogs(_)) {
@@ -758,32 +1063,15 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
             state.forward_to(chat);
             return Task::none();
         }
-        Message::AttachFile => {
-            let task = iced::Task::future(async {
-                let picked = rfd::AsyncFileDialog::new()
-                    .set_title("Send a file")
-                    .pick_file()
-                    .await
-                    .map(|f| f.path().to_string_lossy().into_owned());
-                Message::FilePicked(picked)
-            });
-            return task;
-        }
-        // Ctrl+V: pull an image off the clipboard into a temp file, then feed
-        // it through the same `FilePicked` → `state.send_media` path as the
-        // attach dialog (upload progress, optimistic row, server echo).
-        Message::PasteImage => {
-            let task = iced::Task::future(async { Message::FilePicked(paste_clipboard_image()) });
-            return task;
-        }
-        Message::FilePicked(Some(path)) => {
+        Message::AttachFile | Message::PasteImage => {}
+        Message::FilePicked(_, Some(path)) => {
             if std::path::Path::new(&path).exists() {
                 state.send_media(path);
             } else {
                 state.status = format!("File not found: {path}");
             }
         }
-        Message::FilePicked(None) => {}
+        Message::FilePicked(_, None) => {}
         Message::ToggleStickerPicker => state.toggle_sticker_picker(),
         Message::StickerPicked(set, doc) => state.send_sticker(set, doc),
         Message::CloseStickerPicker => state.close_sticker_picker(),
@@ -847,7 +1135,11 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
             }
         }
         Message::VoiceTick => state.on_voice_tick(),
-        Message::VoiceSeek(secs) => state.voice_seek(secs),
+        Message::VoiceSeek { msg_id, secs } => {
+            if state.playing_voice.as_ref().is_some_and(|(_, id, _)| *id == msg_id) {
+                state.voice_seek(secs);
+            }
+        }
         Message::OpenUrl(url) => {
             // Bare "www." links get a scheme so the opener accepts them.
             let url = if url.starts_with("www.") {
@@ -906,18 +1198,16 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
         }
         Message::Scrolled(y) => state.on_scrolled(y),
         Message::DialogScrolled(y) => state.on_dialog_scrolled(y),
-        Message::PerfTick => {
-            if state.scroll_perf_dur > 0.0 {
-                state.advance_scroll_sim();
-            } else {
-                state.on_perf_tick();
-            }
-        }
+        Message::PerfTick => state.on_perf_tick(),
         Message::TopicChipPicked(root) => state.topic_select(root),
         Message::TopicCreateOpen => state.topic_open_create(),
         Message::TopicCreateTitle(t) => state.topic_title = t,
         Message::TopicCreateSubmit => state.topic_submit_create(),
         Message::TopicCreateCancel => state.topic_cancel_create(),
+        Message::SwitchAccount(_)
+        | Message::AddAccount
+        | Message::TrayTick
+        | Message::AnimationTick => {}
     }
     // A downloaded document was clicked: hand it to the system opener.
     if let Some(path) = state.open_file.take() {
@@ -930,16 +1220,73 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
             return scroll_to::<Message>(MSG_LIST_ID, AbsoluteOffset { x: 0.0, y });
         }
     }
-    // Tray: consume the open/quit requests from the tray thread.
-    if state.tray_actions.open.swap(false, Ordering::SeqCst) {
-        // Save the window to show (dealt with by the shell; unsaved is fine).
-    }
-    if state.tray_actions.quit.swap(false, Ordering::SeqCst) {
-        std::process::exit(0);
-    }
     if state.scroll_to_bottom {
         state.scroll_to_bottom = false;
         return scroll_to_end_task();
+    }
+    Task::none()
+}
+
+fn scroll_content_range(cache: &crate::state::MsgLayoutCache) -> f32 {
+    (cache.total + LIST_BOTTOM_PAD - cache.view_h).max(0.0)
+}
+
+fn simulated_scroll_offset(phase: f32, range: f32) -> f32 {
+    if range <= 0.0 {
+        return 0.0;
+    }
+    let cycle = range * 2.0;
+    let phase = phase.rem_euclid(cycle);
+    if phase <= range { phase } else { cycle - phase }
+}
+
+fn advance_scroll_perf(app: &mut AppState) -> Task<Message> {
+    const PIXELS_PER_SECOND: f32 = 46.0 * 60.0;
+    let now = std::time::Instant::now();
+    if app.scroll_perf.is_none() {
+        app.scroll_perf = Some(ScrollPerf {
+            started: now,
+            last: now,
+            phase: 0.0,
+        });
+        rendered_since();
+    }
+    let perf = app.scroll_perf.as_mut().expect("initialized above");
+    let elapsed = now.duration_since(perf.started);
+    if elapsed.as_secs_f32() >= app.options.scroll_perf {
+        let views = rendered_since();
+        let seconds = elapsed.as_secs_f32().max(f32::EPSILON);
+        let fps = views as f32 / seconds;
+        let ms = if views == 0 { 0.0 } else { seconds * 1000.0 / views as f32 };
+        if let Ok(path) = std::env::var("TG_PERF_LOG") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(
+                    file,
+                    "FINAL fps={fps:.0} ms={ms:.2} views={views} views_s={fps:.0} n={views}"
+                );
+            }
+        }
+        return iced::exit();
+    }
+
+    let dt = now.duration_since(perf.last).as_secs_f32();
+    perf.last = now;
+    perf.phase += dt * PIXELS_PER_SECOND;
+    let phase = perf.phase;
+    let Some(account) = app.active_mut() else {
+        return Task::none();
+    };
+    let range = {
+        let cache = account
+            .state
+            .layout_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.as_ref().map(scroll_content_range)
+    };
+    if let Some(range) = range {
+        account.state.on_scrolled(simulated_scroll_offset(phase, range));
     }
     Task::none()
 }
@@ -979,22 +1326,18 @@ fn login_back(state: &mut State) {
     }
 }
 
-/// Plain counter of `view()` invocations (== redraws the runtime started).
-/// The runtime redraws once per `RedrawRequested`, so this tracks the ACTUAL
-/// frame-presentation rate, as opposed to the scroll-event cadence the FPS
-/// badge averages. Exposed to `state` for the `--perf` log.
-static RENDERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Plain counter of `view()` invocations. A view build is not proof that the
+/// compositor presented a frame, so diagnostics name this metric "views".
+static VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Bump + read the redraw counter (see [`RENDERED`]).
+/// Takes the pending view count for the cadence log.
 pub fn rendered_since() -> u64 {
     use std::sync::atomic::Ordering;
-    RENDERED.swap(0, Ordering::SeqCst)
+    VIEWS.swap(0, Ordering::SeqCst)
 }
 
-/// Rolling frames-per-second measured from ACTUAL `view()` calls (== presents
-/// the runtime performed), so the `--perf` badge shows the real display rate —
-/// not the scroll-event cadence, which over-states it during floods.
-pub fn rendered_per_second() -> f32 {
+/// Rolling view-build rate, sampled exactly once for each visible badge.
+pub fn view_per_second() -> f32 {
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -1017,11 +1360,96 @@ pub fn rendered_per_second() -> f32 {
     }
 }
 
-fn view(state: &State) -> Element<'_> {
+fn view(app: &AppState) -> Element<'_> {
+    animated::begin_view();
+    let content = match app.active() {
+        Some(account) => account_view(&account.state),
+        None => add_account_view(),
+    };
+    let mut page = column![account_switcher(app)];
+    if let Some(notice) = &app.notice {
+        page = page.push(
+            container(
+                text(notice.clone())
+                    .size(theme::font::TIMESTAMP)
+                    .color(rgb(theme::ERROR())),
+            )
+            .padding([6, 14])
+            .width(Length::Fill)
+            .style(list_bg),
+        );
+    }
+    page.push(content).into()
+}
+
+fn account_switcher(app: &AppState) -> Element<'_> {
+    let mut accounts = row![text("Accounts")
+        .size(theme::font::TIMESTAMP)
+        .color(rgb(theme::TEXT_SECONDARY()))]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    for account in app.registry.order().iter().filter_map(|id| app.accounts.get(id)) {
+        let active = Some(account.id) == app.registry.active();
+        accounts = accounts.push(
+            button(
+                text(account.label.clone())
+                    .size(theme::font::TIMESTAMP)
+                    .color(if active {
+                        Color::WHITE
+                    } else {
+                        rgb(theme::TEXT_PRIMARY())
+                    }),
+            )
+            .padding([5, 10])
+            .style(move |theme, status| {
+                if active {
+                    accent_button(theme, status)
+                } else {
+                    flat_button(theme, status)
+                }
+            })
+            .on_press(Message::SwitchAccount(account.id)),
+        );
+    }
+    accounts = accounts.push(
+        button(text("+ Add account").size(theme::font::TIMESTAMP))
+            .padding([5, 10])
+            .style(flat_button)
+            .on_press(Message::AddAccount),
+    );
+    container(accounts)
+        .width(Length::Fill)
+        .padding([5, 12])
+        .style(list_bg)
+        .into()
+}
+
+fn add_account_view() -> Element<'static> {
+    container(
+        column![
+            icon(Icon::Logo, theme::ACCENT(), 64.0),
+            text("Telegram RS").size(theme::font::TITLE),
+            text("Add an account to get started")
+                .size(theme::font::MESSAGE)
+                .color(rgb(theme::TEXT_SECONDARY())),
+            button(text("Add account").color(Color::WHITE))
+                .padding([10, 22])
+                .style(accent_button)
+                .on_press(Message::AddAccount),
+        ]
+        .spacing(16)
+        .align_x(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .into()
+}
+
+fn account_view(state: &State) -> Element<'_> {
     use std::sync::atomic::Ordering;
-    RENDERED.fetch_add(1, Ordering::SeqCst);
-    // Entry into the redraw path: bump the display-fps rolling window.
-    let _ = rendered_per_second();
+    VIEWS.fetch_add(1, Ordering::SeqCst);
     // NOTE: the viewer is NOT a top-level view swap — on GL/NVIDIA, swapping
     // the whole window content for a full-screen image and back stalls
     // surface presentation (last frame stays on screen). It renders as an
@@ -1526,7 +1954,7 @@ fn settings_layer<'a>(state: &'a State) -> Element<'a> {
 /// One tab header of the settings panel (selected one highlighted).
 fn settings_tab_header<'a>(label: &'a str, tab: state::SettingsTab, active: bool) -> Element<'a> {
     button(text(label).size(theme::font::TIMESTAMP).color(if active {
-        Color::WHITE
+        rgb(theme::ACCENT())
     } else {
         rgb(theme::TEXT_SECONDARY())
     }))
@@ -1601,7 +2029,7 @@ fn settings_panel(state: &State) -> Element<'_> {
         row![
             text("Settings")
                 .size(theme::font::NAME)
-                .color(Color::WHITE)
+                .color(rgb(theme::TEXT_PRIMARY()))
                 .font(iced::Font {
                     weight: iced::font::Weight::Bold,
                     ..iced::Font::DEFAULT
@@ -1638,7 +2066,7 @@ fn settings_profile_tab(state: &State) -> Element<'_> {
             container(
                 text(p.name.clone())
                     .size(theme::font::NAME)
-                    .color(Color::WHITE)
+                    .color(rgb(theme::TEXT_PRIMARY()))
                     .font(iced::Font {
                         weight: iced::font::Weight::Bold,
                         ..iced::Font::DEFAULT
@@ -1940,7 +2368,7 @@ fn settings_sessions_tab(state: &State) -> Element<'_> {
                 column![
                     text(s.device.clone())
                         .size(theme::font::TIMESTAMP)
-                        .color(Color::WHITE),
+                        .color(rgb(theme::TEXT_PRIMARY())),
                     text(format!("{} · {}", s.platform, s.country))
                         .size(theme::font::BADGE)
                         .color(rgb(theme::TEXT_SECONDARY())),
@@ -2361,7 +2789,7 @@ fn conversation_pane(state: &State) -> Element<'_> {
         avatar_path,
         state.typing,
         if state.perf_show {
-            Some(format!("{} FPS", rendered_per_second().round()))
+            Some(format!("{} view/s", view_per_second().round()))
         } else {
             None
         },
@@ -3160,7 +3588,7 @@ fn centered_over<'a>(card: impl Into<Element<'a>>) -> Element<'a> {
         .into()
 }
 
-/// Chat header: back, avatar, name + status, search/info icons (+ FPS badge).
+/// Chat header: back, avatar, name + status, search/info icons (+ view-rate badge).
 fn chat_header(
     title: &str,
     avatar_path: Option<&str>,
@@ -3725,11 +4153,10 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
                 // when the duration is known; the flat indicator otherwise.
                 let total = doc.duration.unwrap_or(0.0).max(0.0) as f32;
                 let bar: Element<'a> = if total > 0.0 {
-                    iced::widget::slider(
-                        0.0..=total,
-                        state.voice_elapsed.clamp(0.0, total),
-                        Message::VoiceSeek,
-                    )
+                    let elapsed = if is_this { state.voice_elapsed } else { 0.0 };
+                    iced::widget::slider(0.0..=total, elapsed.clamp(0.0, total), move |secs| {
+                        Message::VoiceSeek { msg_id: m.id, secs }
+                    })
                     .width(Length::Fill)
                     .style(voice_slider_style)
                     .into()
@@ -3790,10 +4217,7 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
                     if m.text.is_empty() {
                         horizontal_spacer()
                     } else {
-                        text(&m.text)
-                            .size(theme::font::MESSAGE)
-                            .color(rgb(theme::TEXT_PRIMARY()))
-                            .into()
+                        message_body(&m.text, &m.code, &m.custom_emoji, state)
                     },
                 ]
                 .spacing(6)
@@ -3819,7 +4243,7 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
                 if m.text.is_empty() {
                     horizontal_spacer()
                 } else {
-                    message_body(&m.text, &m.code)
+                    message_body(&m.text, &m.code, &m.custom_emoji, state)
                 },
             ]
             .spacing(6)
@@ -3841,7 +4265,7 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
                 if m.text.is_empty() {
                     horizontal_spacer()
                 } else {
-                    message_body(&m.text, &m.code)
+                    message_body(&m.text, &m.code, &m.custom_emoji, state)
                 },
             ]
             .spacing(6)
@@ -3850,7 +4274,7 @@ fn message_row<'a>(idx: usize, m: &'a MsgRow, pane_w: f32, state: &'a State) -> 
             placeholder_strip("Loading image…")
         }
     } else {
-        message_body(&m.text, &m.code)
+        message_body(&m.text, &m.code, &m.custom_emoji, state)
     };
 
     // Stack the sender name (group chats) and quote above the media/text body.
@@ -3994,11 +4418,15 @@ fn sticker_message_row<'a>(idx: usize, m: &'a MsgRow) -> Element<'a> {
     };
 
     let img: Element<'a> = match &m.sticker_path {
-        Some(path) => image(image::Handle::from_path(path))
-            .width(Length::Fixed(STICKER_SIZE))
-            .height(Length::Fixed(STICKER_SIZE))
-            .content_fit(iced::ContentFit::Contain)
-            .into(),
+        Some(path) => {
+            let handle = animated::animated_frame(std::path::Path::new(path))
+                .unwrap_or_else(|| image::Handle::from_path(path));
+            image(handle)
+                .width(Length::Fixed(STICKER_SIZE))
+                .height(Length::Fixed(STICKER_SIZE))
+                .content_fit(iced::ContentFit::Contain)
+                .into()
+        }
         None => container(
             text("…")
                 .size(theme::font::NAME)
@@ -4714,20 +5142,16 @@ pub fn messages_list(state: &State, pane_w: f32, view_h: f32) -> Element<'_> {
     let bottom_pad = total - tops.get(end).copied().unwrap_or(total);
 
     let mut cols = column![];
-    let mut prev_out = if start > 0 {
-        Some(out_at(start - 1))
-    } else {
-        None
-    };
     for i in start..end {
         let m = &state.messages[i];
-        if i > 0 {
+        // `top_pad` already ends at this row's top and therefore includes the
+        // gap before a sliced first row. Only materialize gaps inside the slice.
+        if i > start {
             cols = cols.push(
-                iced::widget::Space::new().height(gap_between(prev_out.unwrap_or(m.out), m.out)),
+                iced::widget::Space::new().height(gap_between(out_at(i - 1), m.out)),
             );
         }
         cols = cols.push(message_row(i, m, pane_w, state));
-        prev_out = Some(m.out);
     }
 
     // Reaction strip as a floating overlay first (it replaces the context
@@ -4852,7 +5276,7 @@ fn build_layout(state: &State, pane_w: f32, view_h: f32) -> crate::state::MsgLay
     let heights: Vec<f32> = state
         .messages
         .iter()
-        .map(|m| est_row_height(m, pane_w))
+        .map(|m| est_row_height(state, m, pane_w))
         .collect();
 
     let mut tops = Vec::with_capacity(n);
@@ -4876,73 +5300,234 @@ fn build_layout(state: &State, pane_w: f32, view_h: f32) -> crate::state::MsgLay
     }
 }
 
-/// Cheap O(1) estimate of `message_row`'s layout height for a pane width.
-///
-/// It has no text shaping: char count × an average glyph advance is enough for
-/// the spacer sizing, and any drift is absorbed by [`LIST_OVERSCAN`]. Must stay
-/// in lockstep with `message_row`'s paddings/widths (photo fills the bubble
-/// width with `Contain`, caption gets a 6 px gap, bubble padding is
-/// [`theme::layout::BUBBLE_PAD_X`]/[`theme::layout::BUBBLE_PAD_Y`]).
-fn est_row_height(m: &MsgRow, pane_w: f32) -> f32 {
-    // Stickers: fixed-size frameless block (image + timestamp + gaps).
+/// Measures text with the same paragraph engine, line height, shaping, and
+/// wrapping as the real widget. This runs only while rebuilding the layout
+/// cache; scrolling reuses the resulting geometry.
+fn measured_text_height(
+    content: &str,
+    code: Vec<(usize, usize)>,
+    width: f32,
+    size: f32,
+    font: iced::Font,
+) -> f32 {
+    use iced::advanced::graphics::text::Paragraph;
+    use iced::advanced::text::{LineHeight, Paragraph as _, Shaping, Wrapping};
+
+    macro_rules! text {
+        ($content:expr) => {
+            iced::advanced::Text {
+                content: $content,
+                bounds: iced::Size::new(width.max(1.0), f32::INFINITY),
+                size: size.into(),
+                line_height: LineHeight::default(),
+                font,
+                align_x: iced::advanced::text::Alignment::Default,
+                align_y: iced::alignment::Vertical::Top,
+                shaping: Shaping::Advanced,
+                wrapping: Wrapping::WordOrGlyph,
+            }
+        };
+    }
+    if let Some(spans) = body_spans(content, &code) {
+        Paragraph::with_spans(text!(spans.as_slice())).min_height()
+    } else {
+        Paragraph::with_text(text!(content)).min_height()
+    }
+}
+
+fn inline_height(t: &str, code: Vec<(usize, usize)>, width: f32) -> f32 {
+    measured_text_height(t, code, width, theme::font::MESSAGE, iced::Font::DEFAULT)
+}
+
+fn small_height(t: &str, width: f32) -> f32 {
+    measured_text_height(
+        t,
+        Vec::new(),
+        width,
+        theme::font::TIMESTAMP,
+        iced::Font::DEFAULT,
+    )
+}
+
+fn message_body_height(t: &str, code: &[CodeSpan], width: f32) -> f32 {
+    let parts = message_body_parts(t, code);
+    if parts.is_empty() {
+        return inline_height(t, local_code(code, &(0..t.len())), width);
+    }
+    let mut height = 0.0;
+    for (index, (range, is_block)) in parts.iter().enumerate() {
+        if index > 0 {
+            height += 6.0;
+        }
+        let body = &t[range.clone()];
+        height += if *is_block {
+            let tag = lang_of(code, range);
+            let tag_h = tag.map_or(0.0, |lang| {
+                measured_text_height(
+                    lang,
+                    Vec::new(),
+                    width - 20.0,
+                    theme::font::CODE_TAG,
+                    code_font(),
+                )
+            });
+            let body_h = measured_text_height(
+                body,
+                Vec::new(),
+                width - 20.0,
+                theme::font::CODE,
+                code_font(),
+            );
+            // Borders paint outside the layout; only vertical padding counts.
+            16.0 + tag_h + if tag.is_some() { 6.0 } else { 0.0 } + body_h
+        } else {
+            inline_height(body, local_code(code, range), width)
+        };
+    }
+    height
+}
+
+/// Exact logical height of `message_row` for the current message contents and
+/// pane width. In particular, exterior timestamps can be taller than a short
+/// bubble, reactions add a second row, voice controls have their real slider
+/// height, and code cards include their language, padding, and border.
+fn est_row_height(state: &State, m: &MsgRow, pane_w: f32) -> f32 {
+    let timestamp_h = small_height(
+        &if m.date > 0 {
+            theme::cached_time(m.date)
+        } else {
+            String::new()
+        },
+        80.0,
+    );
+    let meta_h = timestamp_h.max(if m.out { 15.0 } else { 0.0 });
+
     if m.sticker.is_some() {
-        let sender_h = if m.sender_name.is_some() && !m.out {
-            theme::font::TIMESTAMP * 1.3 + 4.0
+        let sender_h = if !m.out {
+            m.sender_name.as_deref().map_or(0.0, |name| {
+                measured_text_height(
+                    name,
+                    Vec::new(),
+                    STICKER_SIZE,
+                    theme::font::TIMESTAMP,
+                    iced::Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..iced::Font::DEFAULT
+                    },
+                ) + 4.0
+            })
         } else {
             0.0
         };
-        return STICKER_SIZE + sender_h + theme::font::TIMESTAMP * 1.3 + 12.0;
+        return sender_h + STICKER_SIZE + 4.0 + meta_h;
     }
+
     let bubble_w = if m.out { pane_w * 0.6 } else { pane_w * 0.7 };
     let inner = (bubble_w - 2.0 * theme::layout::BUBBLE_PAD_X).max(1.0);
-    let font_h = theme::font::MESSAGE;
-
-    // Quoted header (reply / forward): accent bar + 2 small lines + gap.
-    let quote_h = if m.reply_to.is_some() || m.forwarded_from.is_some() {
-        2.0 * theme::font::TIMESTAMP * 1.3 + 6.0
+    let sender = if !m.out {
+        m.sender_name
+            .as_ref()
+            .filter(|_| !m.text.is_empty() || m.photo.is_some() || m.doc.is_some())
     } else {
-        0.0
+        None
+    };
+    let quote = if m.reply_to.is_some() {
+        Some(("Reply", m.reply_to.and_then(|id| {
+            state.messages.iter().find(|row| row.id == id).map(|row| {
+                crate::state::preview_text(&row.text, &row.photo, &row.doc, &row.sticker)
+            })
+        }).unwrap_or_else(|| "Original message".into())))
+    } else {
+        m.forwarded_from
+            .as_ref()
+            .map(|from| ("Forwarded", from.clone()))
     };
 
-    // Group sender name line above the body.
-    let sender_h = if m.sender_name.is_some() && !m.out {
-        theme::font::TIMESTAMP * 1.3 + 4.0
+    let body_h = if let Some(doc) = &m.doc {
+        let caption_h = if m.text.is_empty() {
+            0.0
+        } else {
+            message_body_height(&m.text, &m.code, inner)
+        };
+        let card_h = match doc.kind {
+            bridge::DocKind::Audio { voice: true } => {
+                let bar_h = if doc.duration.unwrap_or(0.0).max(0.0) > 0.0 {
+                    16.0
+                } else {
+                    4.0
+                };
+                small_height("0:00", 60.0).max(18.0).max(bar_h)
+            }
+            _ => {
+                let labels_h = measured_text_height(
+                    if doc.name.is_empty() { "File" } else { &doc.name },
+                    Vec::new(),
+                    1_000_000.0,
+                    theme::font::MESSAGE,
+                    iced::Font::DEFAULT,
+                ) + 2.0 + small_height("0", inner);
+                30.0_f32.max(labels_h)
+            }
+        };
+        // Both document columns contain a zero-height caption placeholder and
+        // therefore retain their 6px spacing even when the caption is empty.
+        card_h + 6.0 + caption_h
+    } else if let Some((w, h)) = m.photo {
+        let media_h = if w == 0 || h == 0 {
+            small_height("Uploading…", inner) + 4.0 + 4.0
+        } else if m.photo_path.is_some() {
+            inner * (h as f32 / w as f32)
+        } else {
+            small_height("Loading image…", inner) + 48.0
+        };
+        // The photo caption column has the same always-present 6px spacing.
+        media_h + 6.0 + if m.text.is_empty() {
+            0.0
+        } else {
+            message_body_height(&m.text, &m.code, inner)
+        }
     } else {
-        0.0
+        message_body_height(&m.text, &m.code, inner)
     };
 
-    // Document card: icon row (~30 px) + optional caption.
-    let doc_h = if m.doc.is_some() { 34.0 } else { 0.0 };
-
-    // Photo: fills the bubble width with `Contain`; the optimistic
-    // (0,0)-dimensioned upload shows the progress strip instead.
-    let photo_h = match m.photo {
-        Some((w, h)) if w > 0 && h > 0 => inner * (h as f32 / w as f32),
-        Some(_) => 30.0,
-        None => 0.0,
-    };
-    let text_h = if m.text.is_empty() {
-        0.0
+    let mut content_h = body_h;
+    if let Some(name) = sender {
+        content_h += 4.0
+            + measured_text_height(
+                name,
+                Vec::new(),
+                inner,
+                theme::font::TIMESTAMP,
+                iced::Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..iced::Font::DEFAULT
+                },
+            );
+    }
+    if let Some((label, snippet)) = quote {
+        let quote_h = 28.0_f32.max(
+            small_height(label, inner) + 1.0 + small_height(&snippet, 1_000_000.0),
+        );
+        content_h += 4.0 + quote_h;
+    }
+    let bubble_h = content_h + 2.0 * theme::layout::BUBBLE_PAD_Y;
+    let bubble_h = if m.reactions.is_empty() {
+        bubble_h
     } else {
-        // ~0.52em average advance per char, 1.3 line height, wrapped at `inner`.
-        let per_line = (inner / (font_h * 0.52)).floor().max(1.0);
-        let lines = (m.text.chars().count() as f32 / per_line).ceil();
-        lines * font_h * 1.3
+        let chip_h = m.reactions.iter().fold(0.0_f32, |height, reaction| {
+            let emoji_h = measured_text_height(
+                &reaction.emoji,
+                Vec::new(),
+                inner,
+                theme::font::TIMESTAMP,
+                emoji_font(),
+            );
+            let count_h = small_height(&reaction.count.max(1).to_string(), inner);
+            height.max(emoji_h.max(count_h) + 4.0)
+        });
+        bubble_h + 3.0 + chip_h
     };
-    let caption = if (m.photo.is_some() || m.doc.is_some()) && !m.text.is_empty() {
-        6.0
-    } else {
-        0.0
-    };
-    let body_gap = if quote_h > 0.0 { 6.0 } else { 0.0 };
-    2.0 * theme::layout::BUBBLE_PAD_Y
-        + quote_h
-        + sender_h
-        + body_gap
-        + doc_h
-        + photo_h
-        + caption
-        + text_h
+    bubble_h.max(meta_h)
 }
 
 // ---------------------------------------------------------------------------
@@ -5005,30 +5590,98 @@ fn avatar_circle(photo: Option<&str>, title: &str, size: f32) -> Element<'static
 
 /// Renders an avatar as a circular, alpha-masked `Handle`.
 ///
-/// The tiny-skia backend ignores `border_radius` on image widgets, so square
-/// images stay square. We decode the thumbnail once per (path, size), mask it
-/// with a circle and memoize the result — the raster pipeline keys its cache
-/// on `Handle::id()`, and `from_rgba` regenerates a fresh id on every call,
-/// so recomputing it per frame would defeat that cache.
+/// Cache identity includes the file's length and modification time, not just
+/// its path, so replacing an avatar cannot resurrect the old pixels. Failed
+/// decodes are cached under the same identity and bounded by the same LRU.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AvatarKey {
+    path: String,
+    px: u32,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+struct AvatarEntry {
+    handle: Option<image::Handle>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct AvatarCache {
+    entries: HashMap<AvatarKey, AvatarEntry>,
+    use_clock: u64,
+}
+
+impl AvatarCache {
+    const CAPACITY: usize = 128;
+
+    fn next_use(&mut self) -> u64 {
+        self.use_clock = self.use_clock.wrapping_add(1);
+        self.use_clock
+    }
+
+    fn get(&mut self, key: &AvatarKey) -> Option<Option<image::Handle>> {
+        let use_clock = self.next_use();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = use_clock;
+        Some(entry.handle.clone())
+    }
+
+    fn insert(&mut self, key: AvatarKey, handle: Option<image::Handle>) {
+        let last_used = self.next_use();
+        self.entries.insert(key, AvatarEntry { handle, last_used });
+        while self.entries.len() > Self::CAPACITY {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+static AVATAR_CACHE: std::sync::LazyLock<std::sync::Mutex<AvatarCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(AvatarCache::default()));
+
+fn avatar_cache() -> &'static std::sync::Mutex<AvatarCache> {
+    &AVATAR_CACHE
+}
+
+fn clear_avatar_cache() {
+    let cache = avatar_cache();
+    *cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = AvatarCache::default();
+}
+
 fn circular_avatar_handle(path: &str, size: f32) -> Option<image::Handle> {
-    use std::sync::Mutex;
-
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<(String, u32), image::Handle>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-
+    let metadata = std::fs::metadata(path).ok()?;
     // Render at 2x so the circle stays crisp on HiDPI displays.
     let px = ((size * 2.0).round() as u32).max(8);
-    let key = (path.to_string(), px);
-    if let Some(h) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
-        return Some(h);
+    let key = AvatarKey {
+        path: path.to_string(),
+        px,
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    };
+    {
+        let cache = avatar_cache();
+        let mut cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(handle) = cache.get(&key) {
+            return handle;
+        }
     }
 
-    let handle = build_circular_avatar(path, px)?;
-    if let Ok(mut c) = cache.lock() {
-        c.insert(key, handle.clone());
-    }
-    Some(handle)
+    // Decode outside the cache lock; negative results are entries too.
+    let handle = build_circular_avatar(path, px);
+    let cache = avatar_cache();
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, handle.clone());
+    handle
 }
 
 fn build_circular_avatar(path: &str, px: u32) -> Option<image::Handle> {
@@ -5299,9 +5952,15 @@ fn voice_slider_style(
 
 /// Subscription: forwards network `UiMessage`s to the application, plus
 /// keyboard shortcuts (Escape closes the context menu / cancels editing).
-/// With `--perf`, a 500 ms tick samples the frame cadence for the FPS overlay.
-fn subscription(state: &State) -> iced::Subscription<Message> {
-    let net = network::network_subscription();
+/// With `--perf`, a 500 ms tick samples the cadence for the view-rate overlay.
+fn subscription(app: &AppState) -> iced::Subscription<Message> {
+    let mut subscriptions: Vec<iced::Subscription<Message>> = app
+        .registry
+        .order()
+        .iter()
+        .filter_map(|id| app.accounts.get(id))
+        .map(|account| network::network_subscription(&account.network).map(Message::Ui))
+        .collect();
     let keys = iced::keyboard::listen().filter_map(|event| match event {
         iced::keyboard::Event::KeyPressed {
             key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -5318,25 +5977,34 @@ fn subscription(state: &State) -> iced::Subscription<Message> {
         }
         _ => None,
     });
-    let timer = if state.scroll_perf_dur > 0.0 {
+    let active = app.active().map(|account| &account.state);
+    let timer = if app.options.scroll_perf > 0.0 {
         // ~200 Hz synthetic fling for end-to-end scroll-rate measurement.
         iced::time::every(std::time::Duration::from_millis(5)).map(|_| Message::PerfTick)
-    } else if state.continuous {
+    } else if app.options.continuous {
         // Continuous redraw loop (mirrors the winit client's always-render
         // behaviour): burns CPU but guarantees the compositor always gets a
         // new frame, defeating any event-triggered-only throttling.
         iced::time::every(std::time::Duration::from_millis(4)).map(|_| Message::PerfTickC)
-    } else if state.perf_show {
+    } else if app.options.perf {
         iced::time::every(std::time::Duration::from_millis(500)).map(|_| Message::PerfTick)
     } else {
         iced::Subscription::none()
     };
-    let voice_tick = if state.playing_voice.is_some() {
+    let tray_tick = iced::time::every(std::time::Duration::from_millis(100))
+        .map(|_| Message::TrayTick);
+    let voice_tick = if active.is_some_and(|state| state.playing_voice.is_some()) {
         iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::VoiceTick)
     } else {
         iced::Subscription::none()
     };
-    iced::Subscription::batch([net, keys, timer, voice_tick])
+    let animation_tick = if animated::has_animations() {
+        iced::time::every(std::time::Duration::from_millis(33)).map(|_| Message::AnimationTick)
+    } else {
+        iced::Subscription::none()
+    };
+    subscriptions.extend([keys, timer, tray_tick, voice_tick, animation_tick]);
+    iced::Subscription::batch(subscriptions)
 }
 
 /// Application entry point (called from the `main.rs` binary of this crate).
@@ -5385,12 +6053,13 @@ pub fn run() -> iced::Result {
 fn window_icon() -> iced::window::Icon {
     const PX: u32 = 128;
     let pixmap = crate::icons::render_logo_rgba(PX);
-    iced::window::icon::from_rgba(pixmap.data().to_vec(), PX, PX).expect("window icon")
+    iced::window::icon::from_rgba(crate::icons::straight_rgba(&pixmap), PX, PX)
+        .expect("window icon")
 }
 
 /// The application theme: iced's own palette follows our light/dark mode so
 /// default-styled widgets (login screen backgrounds, scrollbars) adapt.
-fn app_theme(_state: &state::State) -> iced::Theme {
+fn app_theme(_state: &AppState) -> iced::Theme {
     match theme::mode() {
         theme::ThemeMode::Light => iced::Theme::Light,
         theme::ThemeMode::Dark => iced::Theme::Dark,
@@ -5419,6 +6088,89 @@ fn window_size_from_args() -> (f32, f32) {
 mod tests {
     use super::*;
 
+    fn test_app() -> (AppState, AccountId, AccountId, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "telegram-rs-app-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut registry = AccountRegistry::default();
+        let first = registry.add(&root).unwrap();
+        let second = registry.add(&root).unwrap();
+        let mut accounts = HashMap::new();
+        for (id, label) in [(first, "First"), (second, "Second")] {
+            let (req_tx, _req_rx) = tokio::sync::mpsc::unbounded_channel();
+            let network = network::NetworkHandle {
+                account: id,
+                req_tx: req_tx.clone(),
+            };
+            accounts.insert(
+                id,
+                AccountState {
+                    id,
+                    label: label.into(),
+                    state: State::new(req_tx),
+                    network,
+                },
+            );
+        }
+        let app = AppState {
+            root: root.clone(),
+            registry,
+            accounts,
+            options: AccountOptions {
+                demo: true,
+                open_first: false,
+                big: false,
+                perf: false,
+                continuous: false,
+                scroll_perf: 0.0,
+            },
+            notification_view: std::sync::Arc::new(network::NotificationView::default()),
+            tray_actions: std::sync::Arc::new(tray::TrayActions::default()),
+            notice: None,
+            scroll_perf: None,
+        };
+        (app, first, second, root)
+    }
+
+    #[test]
+    fn background_events_stay_in_their_account() {
+        let (mut app, first, second, root) = test_app();
+        let _ = update(
+            &mut app,
+            Message::Ui(AccountEvent {
+                account: second,
+                message: UiMessage::LoginOk {
+                    name: "Second User".into(),
+                },
+            }),
+        );
+        assert!(!app.accounts[&first].state.authenticated);
+        assert!(app.accounts[&second].state.authenticated);
+        assert_eq!(app.accounts[&second].label, "Second User");
+        assert_eq!(app.registry.active(), Some(first));
+
+        let _ = update(&mut app, Message::SwitchAccount(second));
+        assert_eq!(app.registry.active(), Some(second));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn logout_removes_only_that_account_and_keeps_its_directory_until_purge() {
+        let (mut app, first, second, root) = test_app();
+        let second_path = app.registry.paths(&root, second).unwrap().directory().to_path_buf();
+        app.remove_logged_out(second, None);
+        assert_eq!(app.registry.order(), &[first]);
+        assert_eq!(app.registry.active(), Some(first));
+        assert!(!app.accounts.contains_key(&second));
+        assert!(second_path.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn body_spans_plain_text_stays_none() {
         assert!(body_spans("just words", &[]).is_none());
@@ -5433,12 +6185,11 @@ mod tests {
         // Ellipsis-only decorations stay plain.
         assert!(line_spans("…").is_none());
         // Emoji in a preview split into text/emoji/text spans.
-        use iced::font::Font;
         let spans = line_spans("Great! see you tomorrow 👋").unwrap();
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].text, "Great! see you tomorrow ");
         assert_eq!(spans[1].text, "👋");
-        assert_eq!(spans[1].font, Some(Font::with_name("Noto Color Emoji")));
+        assert_eq!(spans[1].font, Some(emoji_font()));
     }
 
     #[test]
@@ -5449,12 +6200,11 @@ mod tests {
 
     #[test]
     fn body_spans_emoji_get_emoji_font() {
-        use iced::font::Font;
         let spans = body_spans("Salut 👋 !", &[]).unwrap();
         assert_eq!(spans.len(), 3);
         assert_eq!(spans[0].text, "Salut ");
         assert_eq!(spans[1].text, "👋");
-        assert_eq!(spans[1].font, Some(Font::with_name("Noto Color Emoji")));
+        assert_eq!(spans[1].font, Some(emoji_font()));
         assert_eq!(spans[2].text, " !");
         // Emoji + link in one message: both treatments compose.
         let spans = body_spans("docs 👉 https://doc.rust-lang.org", &[]).unwrap();
@@ -5499,6 +6249,108 @@ mod tests {
     }
 
     #[test]
+    fn scroll_perf_uses_content_extent_and_ping_pongs() {
+        let cache = crate::state::MsgLayoutCache {
+            pane_w: 600.0,
+            view_h: 600.0,
+            epoch: 0,
+            heights: vec![],
+            tops: vec![],
+            total: 950.0,
+        };
+        let range = scroll_content_range(&cache);
+        assert_eq!(range, 378.0);
+        assert_eq!(simulated_scroll_offset(100.0, range), 100.0);
+        assert_eq!(simulated_scroll_offset(range + 100.0, range), range - 100.0);
+        assert_eq!(simulated_scroll_offset(10.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn avatar_cache_retains_negative_entries_and_evicts_lru() {
+        let key = |n| AvatarKey {
+            path: format!("avatar-{n}"),
+            px: 32,
+            len: n,
+            modified: None,
+        };
+        let mut cache = AvatarCache::default();
+        cache.insert(key(0), None);
+        assert_eq!(cache.get(&key(0)), Some(None));
+        for n in 1..=AvatarCache::CAPACITY as u64 {
+            cache.insert(
+                key(n),
+                Some(image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0])),
+            );
+        }
+        assert_eq!(cache.entries.len(), AvatarCache::CAPACITY);
+        assert!(!cache.entries.contains_key(&key(0)));
+        assert!(cache.entries.contains_key(&key(AvatarCache::CAPACITY as u64)));
+    }
+
+    #[test]
+    fn virtual_row_heights_match_real_widget_layout() {
+        use crate::bridge::{DocKind, DocMeta, ReactionChip};
+        use iced::advanced::layout::Limits;
+        use iced::advanced::widget::Tree;
+
+        fn assert_matches(m: MsgRow) {
+            let (req_tx, _req_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut state = State::new(req_tx);
+            state.open_chat = Some(42);
+            state.messages = vec![m];
+            let expected = est_row_height(&state, &state.messages[0], 600.0);
+            let mut element = message_row(0, &state.messages[0], 600.0, &state);
+            let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(16.0),
+            ));
+            let limits = Limits::new(
+                iced::Size::new(0.0, 0.0),
+                iced::Size::new(600.0, 5_000.0),
+            );
+            let mut tree = Tree::empty();
+            element.as_widget().diff(&mut tree);
+            let actual = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits)
+                .size()
+                .height;
+            assert!(
+                (expected - actual).abs() < 0.01,
+                "estimated {expected}, laid out {actual} for {:?}",
+                state.messages[0]
+            );
+        }
+
+        assert_matches(MsgRow {
+            reactions: vec![ReactionChip {
+                emoji: "🎉".into(),
+                count: 3,
+                chosen: false,
+            }],
+            ..MsgRow::text(1, "short", 100, false)
+        });
+        assert_matches(MsgRow::text(2, String::new(), 100, false));
+        assert_matches(MsgRow {
+            doc: Some(DocMeta {
+                name: "voice.ogg".into(),
+                size: 100,
+                kind: DocKind::Audio { voice: true },
+                duration: Some(12.0),
+            }),
+            ..MsgRow::text(3, String::new(), 100, true)
+        });
+        assert_matches(MsgRow {
+            code: vec![CodeSpan {
+                start: 0,
+                end: 18,
+                block: Some("rust".into()),
+            }],
+            ..MsgRow::text(4, "fn main() {\n}\nmore", 100, false)
+        });
+    }
+
+    #[test]
     fn sticker_rows_render_headlessly_with_fixed_height() {
         use crate::bridge::StickerMeta;
 
@@ -5528,15 +6380,15 @@ mod tests {
         let _ = el;
 
         // Height estimate: fixed-size block, independent of the pane width.
-        let h_narrow = est_row_height(&state.messages[0], 400.0);
-        let h_wide = est_row_height(&state.messages[0], 1200.0);
+        let h_narrow = est_row_height(&state, &state.messages[0], 400.0);
+        let h_wide = est_row_height(&state, &state.messages[0], 1200.0);
         assert_eq!(h_narrow, h_wide, "sticker rows have a fixed height");
         assert!(
             h_wide > 180.0 && h_wide < 320.0,
             "sane magnitude, got {h_wide}"
         );
         // Sender name adds a line for incoming group stickers only.
-        let out_h = est_row_height(&state.messages[1], 800.0);
+        let out_h = est_row_height(&state, &state.messages[1], 800.0);
         assert!(out_h < h_wide, "no sender line on outgoing stickers");
     }
 

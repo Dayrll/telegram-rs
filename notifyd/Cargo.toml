@@ -1,0 +1,24 @@
+[package]
+name = "telegram-rs-notifyd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "telegram_rs_notifyd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "telegram-rs-notifyd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "io-util", "fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fs2 = "0.4"
+grammers-client = { git = "https://codeberg.org/Lonami/grammers", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4" }
+grammers-session = { git = "https://codeberg.org/Lonami/grammers", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4", features = ["serde"] }
+notify-rust = "4"
+tg = { path = "../tg" }

@@ -30,11 +30,6 @@ fn write_theme_mode_at(path: &std::path::Path, m: ThemeMode) {
     let _ = std::fs::write(path, m.as_str());
 }
 
-/// Default location of the `theme-mode` file inside the app data dir.
-fn theme_mode_path() -> std::path::PathBuf {
-    crate::network::data_dir().join("theme-mode")
-}
-
 /// One-line preview of a message for list rows / reply snippets: the text,
 /// or a media placeholder when there is none.
 pub fn preview_text(
@@ -67,7 +62,7 @@ pub fn preview_text(
     String::new()
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -105,11 +100,6 @@ fn write_last_chat_at(path: &std::path::Path, id: Option<i64>) {
     };
 }
 
-/// Default location of the `last-chat` marker inside the app data dir.
-fn last_chat_path() -> std::path::PathBuf {
-    crate::network::data_dir().join("last-chat")
-}
-
 // ---------------------------------------------------------------------------
 // Emoji picker (composer): panel flag + recently used emojis
 // ---------------------------------------------------------------------------
@@ -136,11 +126,6 @@ fn write_emoji_recents_at(path: &std::path::Path, recents: &[String]) {
     let _ = std::fs::write(path, recents.join("\n"));
 }
 
-/// Default location of the `emoji-recents` file inside the app data dir.
-fn emoji_recents_path() -> std::path::PathBuf {
-    crate::network::data_dir().join("emoji-recents")
-}
-
 /// Sign-in flow step (only used while unauthenticated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginStep {
@@ -164,11 +149,6 @@ pub enum QrStage {
 // ---------------------------------------------------------------------------
 // Notifications preference persistence ("on"/"off" file in the data dir)
 // ---------------------------------------------------------------------------
-
-/// Default location of the `notifications` file inside the app data dir.
-fn notifications_path() -> std::path::PathBuf {
-    crate::network::data_dir().join("notifications")
-}
 
 /// Reads the persisted notifications flag from `path` (`"off"` = disabled,
 /// anything else — including a missing file — = enabled).
@@ -296,10 +276,14 @@ pub(crate) struct MsgLayoutCache {
 /// Application state.
 #[derive(Debug)]
 pub struct State {
-    /// Sender for requests to the network runtime.
+    /// Sender for requests to this account's network runtime.
     pub req_tx: tokio::sync::mpsc::UnboundedSender<Request>,
+    /// Per-account session, media and UI marker paths.
+    pub paths: Option<crate::accounts::AccountPaths>,
 
     pub dialogs: Vec<ChatRow>,
+    /// Live server messages already folded into non-open dialog badges.
+    seen_live_messages: HashSet<(i64, i32)>,
     pub messages: Vec<MsgRow>,
     pub open_chat: Option<i64>,
     pub chat_title: String,
@@ -321,11 +305,15 @@ pub struct State {
     /// Open context menu, if any.
     pub context_menu: Option<ContextMenu>,
     /// Row (into `messages`) showing the floating reaction strip, if any.
+    /// Derived from `react_msg_id` whenever the message layout changes.
     pub react_row: Option<usize>,
+    react_msg_id: Option<i32>,
     /// True when the reaction strip's "+" emoji picker grid is expanded.
     pub react_picker: bool,
     /// Message id being edited; its old text lives in `composer`.
     pub editing: Option<i32>,
+    /// Composer draft displaced by the active edit, restored on submit/Escape.
+    edit_draft: Option<String>,
 
     // -----------------------------------------------------------------
     // Group/channel creation + chat management
@@ -347,8 +335,8 @@ pub struct State {
     pub confirm_leave: Option<(ConfirmKind, i64)>,
     /// Message the composer is replying to, if any.
     pub reply_target: Option<ReplyTarget>,
-    /// Index of the message being forwarded (chat-picker overlay open).
-    pub forward_pick: Option<usize>,
+    /// Id of the message being forwarded (chat-picker overlay open).
+    pub forward_pick: Option<i32>,
     /// A downloaded document the user asked to open (consumed by the shell
     /// layer, which launches the system opener).
     pub open_file: Option<String>,
@@ -387,6 +375,8 @@ pub struct State {
     /// Monotonic token source for optimistic media sends (ties upload
     /// progress events back to their row).
     next_media_token: u64,
+    next_request_id: u64,
+    search_request_id: Option<u64>,
 
     /// Shared tray flags (open/quit) polled by the shell.
     pub tray_actions: Arc<crate::tray::TrayActions>,
@@ -510,6 +500,9 @@ pub struct State {
     pub sticker_sets: Vec<StickerSetBridge>,
     /// Downloaded picker thumbnails keyed by document id.
     pub sticker_thumbs: HashMap<i64, String>,
+    /// Downloaded custom emoji documents keyed by document id. This cache is
+    /// per-account because each `State` belongs to one network runtime.
+    custom_emoji_paths: HashMap<i64, std::path::PathBuf>,
 
     // -----------------------------------------------------------------
     // Settings panel (global overlay, NOT reset when switching chats)
@@ -596,7 +589,9 @@ impl State {
     pub fn new(req_tx: tokio::sync::mpsc::UnboundedSender<Request>) -> Self {
         Self {
             req_tx,
+            paths: None,
             dialogs: Vec::new(),
+            seen_live_messages: HashSet::new(),
             messages: Vec::new(),
             open_chat: None,
             chat_title: String::new(),
@@ -608,8 +603,10 @@ impl State {
             typing: false,
             context_menu: None,
             react_row: None,
+            react_msg_id: None,
             react_picker: false,
             editing: None,
+            edit_draft: None,
             create_menu_open: false,
             create_dialog: None,
             create_title: String::new(),
@@ -634,6 +631,8 @@ impl State {
             voice_sim_started: None,
             voice_paused_path: None,
             next_media_token: 1,
+            next_request_id: 0,
+            search_request_id: None,
             tray_actions: Arc::new(crate::tray::TrayActions::default()),
             login_step: LoginStep::Phone,
             login_input: String::new(),
@@ -675,6 +674,7 @@ impl State {
             sticker_picker_open: false,
             sticker_sets: Vec::new(),
             sticker_thumbs: HashMap::new(),
+            custom_emoji_paths: HashMap::new(),
             settings_open: false,
             settings_tab: SettingsTab::Profile,
             privacy: HashMap::new(),
@@ -706,6 +706,16 @@ impl State {
         }
     }
 
+    pub fn with_account_paths(mut self, paths: crate::accounts::AccountPaths) -> Self {
+        self.paths = Some(paths);
+        self
+    }
+
+    /// Returns a downloaded custom emoji from this account's cache.
+    pub fn custom_emoji_path(&self, document_id: i64) -> Option<std::path::PathBuf> {
+        self.custom_emoji_paths.get(&document_id).cloned()
+    }
+
     /// Sets the "open first chat once the list is loaded" convenience flag.
     pub fn with_auto_open_first(mut self, on: bool) -> Self {
         self.auto_open_first = on;
@@ -717,19 +727,22 @@ impl State {
     /// same flag).
     pub fn with_persist_ui(mut self, on: bool) -> Self {
         self.persist_ui = on;
-        self.initial_chat = read_last_chat_at(&last_chat_path());
+        self.initial_chat = self.paths.as_ref().and_then(|p| read_last_chat_at(&p.last_chat()));
         if on {
-            self.emoji_recents = read_emoji_recents_at(&emoji_recents_path());
-            self.notifications_on = read_notifications_at(&notifications_path());
+            if let Some(paths) = &self.paths {
+                self.emoji_recents = read_emoji_recents_at(&paths.emoji_recents());
+                self.notifications_on = read_notifications_at(&paths.notifications());
+            }
             use std::sync::atomic::Ordering;
             self.notify_pref
                 .0
                 .store(self.notifications_on, Ordering::SeqCst);
-            // Theme: restore from disk AND apply to the live palette so the
-            // very first frame already uses it.
-            let m = read_theme_mode_at(&theme_mode_path());
-            self.theme_mode = m;
-            crate::theme::set_mode(m);
+            // Theme is account-local just like drafts, recents and markers.
+            if let Some(paths) = &self.paths {
+                let m = read_theme_mode_at(&paths.data().join("theme-mode"));
+                self.theme_mode = m;
+                crate::theme::set_mode(m);
+            }
         }
         self
     }
@@ -743,7 +756,9 @@ impl State {
         };
         crate::theme::set_mode(self.theme_mode);
         if self.persist_ui {
-            write_theme_mode_at(&theme_mode_path(), self.theme_mode);
+            if let Some(paths) = &self.paths {
+                write_theme_mode_at(&paths.data().join("theme-mode"), self.theme_mode);
+            }
         }
     }
 
@@ -773,6 +788,9 @@ impl State {
     /// that changes row heights/offsets (`messages` content or the context
     /// menu); the view rebuilds the metrics lazily on the next frame.
     pub fn invalidate_layout(&mut self) {
+        if let Some(id) = self.react_msg_id {
+            self.react_row = self.messages.iter().position(|m| m.id == id);
+        }
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
     }
 
@@ -914,6 +932,7 @@ impl State {
         match msg {
             UiMessage::Connecting => self.connecting = true,
             UiMessage::Dialogs(rows) => {
+                self.connecting = false;
                 self.dialogs = rows;
                 // Pre-ellipsize every list label once (see `dialog_short`), so
                 // the view can borrow them per frame instead of allocating.
@@ -938,12 +957,32 @@ impl State {
                     // The latest pinned row in the payload seeds the banner;
                     // the authoritative `PinnedMessage` (fetched right after)
                     // overrides it.
-                    self.pinned_id = rows.iter().rev().find(|m| m.pinned).map(|m| m.id);
-                    // `messages` is the topic-filtered view of the history.
-                    self.topic_all_messages = rows;
-                    self.messages = Self::topic_view(&self.topic_all_messages, self.topic_selected);
+                    // Reconcile rather than replace: a refresh must not erase
+                    // optimistic sends, upload progress, downloaded paths or
+                    // read marks learned after the request was issued.
+                    Self::reconcile_snapshot(&mut self.topic_all_messages, rows);
+                    self.pinned_id = self
+                        .topic_all_messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.pinned)
+                        .map(|m| m.id);
+                    for (root, thread) in &mut self.topic_messages {
+                        for row in self
+                            .topic_all_messages
+                            .iter()
+                            .filter(|m| Self::topic_in_thread(m, *root))
+                        {
+                            Self::merge_new_message(thread, row.clone());
+                        }
+                    }
+                    self.apply_topic_filter();
                     self.loading = false;
-                    self.editing = None;
+                    if self.editing.is_some_and(|id| {
+                        !self.topic_all_messages.iter().any(|m| m.id == id)
+                    }) {
+                        self.restore_edit_draft();
+                    }
                     self.context_menu = None;
                     // Scroll to the bottom on open, or when a new message
                     // arrived (not for a plain edit/refresh).
@@ -955,15 +994,20 @@ impl State {
                 }
             }
             UiMessage::TopicMessages { id, root, rows } => {
-                // Cache the on-demand thread fetch (messages.getReplies); the
-                // view is restored right away if that topic is selected.
+                // Cache the on-demand thread and retain the same rows in the
+                // full history, so switching between views never loses them.
                 if self.open_chat == Some(id) {
-                    self.topic_messages.insert(root, rows);
+                    if let Some(thread) = self.topic_messages.get_mut(&root) {
+                        Self::reconcile_snapshot(thread, rows);
+                    } else {
+                        self.topic_messages.insert(root, rows);
+                    }
+                    for row in self.topic_messages.get(&root).into_iter().flatten() {
+                        Self::merge_new_message(&mut self.topic_all_messages, row.clone());
+                    }
                     if self.topic_selected == Some(root) {
-                        self.messages =
-                            self.topic_messages.get(&root).cloned().unwrap_or_default();
+                        self.apply_topic_filter();
                         self.loading = false;
-                        self.invalidate_layout();
                     }
                 }
             }
@@ -972,6 +1016,7 @@ impl State {
                 id,
                 text,
                 code,
+                custom_emoji,
                 date,
                 out,
                 photo,
@@ -983,6 +1028,8 @@ impl State {
                 sender_name,
                 sender_id,
                 reactions,
+                random_id,
+                upload_token,
             } => {
                 // Open chat? Merge the message (dedupe the optimistic local
                 // send, which is tagged id=0) into the full history, then
@@ -994,8 +1041,11 @@ impl State {
                     // the selected thread.
                     let row = MsgRow {
                         id,
+                        random_id,
+                        upload_token,
                         text,
                         code,
+                        custom_emoji,
                         date,
                         out,
                         photo,
@@ -1011,6 +1061,13 @@ impl State {
                     };
                     Self::merge_new_message(&mut self.topic_all_messages, row);
                     let stored = self.topic_all_messages.iter().find(|m| m.id == id).cloned();
+                    if let Some(stored) = &stored {
+                        for (root, thread) in &mut self.topic_messages {
+                            if Self::topic_in_thread(stored, *root) {
+                                Self::merge_new_message(thread, stored.clone());
+                            }
+                        }
+                    }
                     let in_view = self.topic_selected.is_none_or(|root| {
                         stored
                             .as_ref()
@@ -1049,15 +1106,24 @@ impl State {
                     self.invalidate_layout();
                     return;
                 }
-                // Otherwise: update the list row (preview + unread only for
-                // incoming messages).
+                // Otherwise: update the list row once per server message. Live
+                // retries must not double-count unread badges, and a delayed
+                // older event must not move the dialog preview backwards.
+                if id > 0 && !self.seen_live_messages.insert((chat_id, id)) {
+                    return;
+                }
                 if let Some(row) = self.dialogs.iter_mut().find(|r| r.id == chat_id) {
-                    row.subtitle = preview_text(&text, &photo, &doc, &sticker);
-                    row.date = date;
+                    let newest = date >= row.date;
+                    if newest {
+                        row.subtitle = preview_text(&text, &photo, &doc, &sticker);
+                        row.date = date;
+                    }
                     if !out {
                         row.unread += 1;
                     }
-                    self.refresh_dialog_short(chat_id);
+                    if newest {
+                        self.refresh_dialog_short(chat_id);
+                    }
                 }
             }
             UiMessage::MessageEdited {
@@ -1065,36 +1131,31 @@ impl State {
                 id,
                 text,
                 code,
+                custom_emoji,
                 date,
             } => {
                 if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
+                    self.mutate_message_stores(|m| {
                         if m.id == id {
                             m.text = text.clone();
                             m.code = code.clone();
+                            m.custom_emoji = custom_emoji.clone();
                             m.date = date;
-                            break;
                         }
-                    }
-                    for m in &mut self.topic_all_messages {
-                        if m.id == id {
-                            m.text = text;
-                            m.code = code;
-                            m.date = date;
-                            break;
-                        }
-                    }
+                    });
                     self.invalidate_layout();
                 } else if let Some(row) = self.dialogs.iter_mut().find(|r| r.id == chat_id) {
                     row.subtitle = text;
                     self.refresh_dialog_short(chat_id);
                 }
             }
-            UiMessage::MessageDeleted { ids } => {
-                self.messages.retain(|m| !ids.contains(&m.id));
-                self.topic_all_messages.retain(|m| !ids.contains(&m.id));
+            UiMessage::MessageDeleted { chat_id, ids } => {
+                if self.open_chat != Some(chat_id) {
+                    return;
+                }
+                self.retain_message_stores(&ids);
                 if self.editing.is_some_and(|e| ids.contains(&e)) {
-                    self.editing = None;
+                    self.restore_edit_draft();
                 }
                 if self.pinned_id.is_some_and(|p| ids.contains(&p)) {
                     self.pinned_id = None;
@@ -1105,13 +1166,8 @@ impl State {
             UiMessage::PinnedMessage { chat_id, msg_id } => {
                 if self.open_chat == Some(chat_id) {
                     self.pinned_id = msg_id;
-                    // Sync the per-row flags with the authoritative pin state.
-                    for m in &mut self.messages {
-                        let is_pin = msg_id == Some(m.id);
-                        if m.pinned != is_pin {
-                            m.pinned = is_pin;
-                        }
-                    }
+                    // Sync every cached copy with the authoritative pin state.
+                    self.mutate_message_stores(|m| m.pinned = msg_id == Some(m.id));
                     self.invalidate_layout();
                 }
             }
@@ -1140,12 +1196,18 @@ impl State {
                 if self.open_chat == Some(chat_id) {
                     for m in &mut self.topic_all_messages {
                         if m.id == msg_id {
-                            merge_reactions(&mut m.reactions, &reactions);
+                            m.reactions = reactions.clone();
+                        }
+                    }
+                    for thread in self.topic_messages.values_mut() {
+                        if let Some(m) = thread.iter_mut().find(|m| m.id == msg_id) {
+                            m.reactions = reactions.clone();
                         }
                     }
                     if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
-                        merge_reactions(&mut m.reactions, &reactions);
+                        m.reactions = reactions;
                     }
+                    self.invalidate_layout();
                 }
             }
             UiMessage::PhotoReady {
@@ -1154,12 +1216,11 @@ impl State {
                 path,
             } => {
                 if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
+                    self.mutate_message_stores(|m| {
                         if m.id == msg_id {
-                            m.photo_path = path;
-                            break;
+                            m.photo_path = path.clone();
                         }
-                    }
+                    });
                     self.invalidate_layout();
                 }
             }
@@ -1170,12 +1231,11 @@ impl State {
             } => {
                 if self.open_chat == Some(chat_id) {
                     let downloaded = path.clone();
-                    for m in &mut self.messages {
+                    self.mutate_message_stores(|m| {
                         if m.id == msg_id {
                             m.doc_path = downloaded.clone();
-                            break;
                         }
-                    }
+                    });
                     if let Some(p) = path {
                         self.doc_downloaded(chat_id, msg_id, &p);
                     }
@@ -1188,12 +1248,11 @@ impl State {
                 path,
             } => {
                 if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
+                    self.mutate_message_stores(|m| {
                         if m.id == msg_id {
-                            m.sticker_path = path;
-                            break;
+                            m.sticker_path = path.clone();
                         }
-                    }
+                    });
                     self.invalidate_layout();
                 }
             }
@@ -1201,6 +1260,10 @@ impl State {
                 if let Some(p) = path {
                     self.sticker_thumbs.insert(doc_id, p);
                 }
+            }
+            UiMessage::CustomEmojiReady { document_id, path } => {
+                self.custom_emoji_paths.insert(document_id, path);
+                self.invalidate_layout();
             }
             UiMessage::StickerSets(sets) => {
                 // Only refresh when the picker still wants them (stale
@@ -1217,12 +1280,11 @@ impl State {
                 if self.open_chat != Some(chat_id) {
                     return;
                 }
-                for m in &mut self.messages {
+                self.mutate_message_stores(|m| {
                     if m.upload_token == Some(token) {
                         m.uploading = Some(progress.clamp(0.0, 1.0));
-                        break;
                     }
-                }
+                });
             }
             UiMessage::UploadDone { chat_id, token } => {
                 if self.open_chat != Some(chat_id) {
@@ -1230,23 +1292,42 @@ impl State {
                 }
                 // Upload finished: hold at 100% until the server echo
                 // replaces the row (dedup clears `uploading`).
-                for m in &mut self.messages {
+                self.mutate_message_stores(|m| {
                     if m.upload_token == Some(token) && m.uploading.is_some() {
                         m.uploading = Some(1.0);
-                        break;
                     }
-                }
+                });
             }
-            UiMessage::SearchResults { id, query, hits } => {
-                // Guard races: only apply if the search UI is still open and
-                // matches the response's mode/query.
+            UiMessage::UploadFailed { chat_id, token } => {
+                if self.open_chat != Some(chat_id) {
+                    return;
+                }
+                self.messages.retain(|m| m.upload_token != Some(token));
+                self.topic_all_messages.retain(|m| m.upload_token != Some(token));
+                for thread in self.topic_messages.values_mut() {
+                    thread.retain(|m| m.upload_token != Some(token));
+                }
+                self.invalidate_layout();
+            }
+            UiMessage::SearchResults {
+                id,
+                query,
+                request_id,
+                hits,
+            } => {
+                // Guard races: only the active request may change results or
+                // clear the pending indicator. Compare normalized queries so
+                // leading/trailing whitespace doesn't reject a valid reply.
                 let mode_matches = match (&self.search_mode, id) {
                     (Some(SearchMode::Global), None) => true,
                     (Some(SearchMode::InChat), Some(chat_id)) => self.open_chat == Some(chat_id),
                     _ => false,
                 };
-                self.search_pending = false;
-                if mode_matches && self.search_query == query {
+                if mode_matches
+                    && self.search_request_id == Some(request_id)
+                    && self.search_query.trim() == query.trim()
+                {
+                    self.search_pending = false;
                     self.search_hits = hits;
                 }
             }
@@ -1254,21 +1335,14 @@ impl State {
                 if let Some(row) = self.dialogs.iter_mut().find(|r| r.id == id) {
                     row.unread = 0;
                 }
-                if self.open_chat == Some(id) {
-                    for m in &mut self.messages {
-                        if m.out {
-                            m.read = true;
-                        }
-                    }
-                }
             }
             UiMessage::OutboxRead { chat_id, max_id } => {
                 if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
+                    self.mutate_message_stores(|m| {
                         if m.out && m.id <= max_id {
                             m.read = true;
                         }
-                    }
+                    });
                 }
             }
             UiMessage::UnreadCount { chat_id, count } => {
@@ -1299,10 +1373,8 @@ impl State {
                     self.chat_info = Some(detail);
                 }
             }
-            UiMessage::Participants(rows) => {
-                // The payload carries no chat id; members are only requested
-                // while the panel is open on the current chat.
-                if self.info_open {
+            UiMessage::Participants { chat_id, rows } => {
+                if self.open_chat == Some(chat_id) && self.info_open {
                     if let Some(k) = self.kick_confirm {
                         if !rows.iter().any(|p| p.id == k) {
                             self.kick_confirm = None;
@@ -1311,10 +1383,12 @@ impl State {
                     self.participants = rows;
                 }
             }
-            UiMessage::ParticipantKicked { user_id } => {
-                self.participants.retain(|p| p.id != user_id);
-                if self.kick_confirm == Some(user_id) {
-                    self.kick_confirm = None;
+            UiMessage::ParticipantKicked { chat_id, user_id } => {
+                if self.open_chat == Some(chat_id) {
+                    self.participants.retain(|p| p.id != user_id);
+                    if self.kick_confirm == Some(user_id) {
+                        self.kick_confirm = None;
+                    }
                 }
             }
             UiMessage::MemberUpdated { chat_id, user_id } => {
@@ -1372,6 +1446,7 @@ impl State {
             }
             UiMessage::LoginOk { name } => {
                 self.authenticated = true;
+                self.connecting = false;
                 self.login_input.clear();
                 self.login_error = false;
                 self.qr_cancelled();
@@ -1420,14 +1495,41 @@ impl State {
             UiMessage::CacheCleared { bytes } => {
                 self.cache_bytes = Some(bytes);
                 self.confirm_clear_cache = false;
+                self.custom_emoji_paths.clear();
+                self.invalidate_layout();
             }
-            UiMessage::LoggedOut => self.reset_to_login(),
-            UiMessage::Error(e) => {
-                self.loading = false;
+            UiMessage::LoggedOut { server_error } => {
+                self.reset_to_login();
+                if let Some(error) = server_error {
+                    self.login_error = true;
+                    self.status = format!(
+                        "Signed out locally, but server session revocation failed: {error}"
+                    );
+                }
+            }
+            UiMessage::Error {
+                error,
+                chat_id,
+                request_id,
+            } => {
+                self.connecting = false;
+                if let Some(request_id) = request_id {
+                    if self.search_request_id != Some(request_id) {
+                        return;
+                    }
+                    self.search_pending = false;
+                    self.search_request_id = None;
+                }
+                if let Some(chat_id) = chat_id {
+                    if self.open_chat != Some(chat_id) {
+                        return;
+                    }
+                    self.loading = false;
+                }
                 if !self.authenticated {
                     self.login_error = true;
                 }
-                self.status = e;
+                self.status = error;
             }
             UiMessage::Privacy { key, preset } => self.on_privacy(key, preset),
         }
@@ -1667,13 +1769,13 @@ impl State {
         }
         self.context_menu = None;
         if self.react_row.take().is_some() || self.react_picker {
+            self.react_msg_id = None;
             self.react_picker = false;
             self.invalidate_layout();
             return; // reaction strip (and expandable picker) closed itself
         }
         if self.editing.is_some() {
-            self.editing = None;
-            self.composer.clear();
+            self.restore_edit_draft();
         }
         if self.reply_target.take().is_some() {
             // Reply cancelled; keep the typed text.
@@ -1715,7 +1817,9 @@ impl State {
         self.emoji_recents.insert(0, emoji);
         self.emoji_recents.truncate(EMOJI_RECENTS_MAX);
         if self.persist_ui {
-            write_emoji_recents_at(&emoji_recents_path(), &self.emoji_recents);
+            if let Some(paths) = &self.paths {
+                write_emoji_recents_at(&paths.emoji_recents(), &self.emoji_recents);
+            }
         }
     }
 
@@ -1740,26 +1844,25 @@ impl State {
         let Some(menu) = self.context_menu.take() else {
             return;
         };
-        if self.messages.get(menu.row).is_none() {
+        let Some(m) = self.messages.get(menu.row) else {
             return;
-        }
-        self.forward_pick = Some(menu.row);
+        };
+        self.forward_pick = Some(m.id);
         self.invalidate_layout();
     }
 
     /// Confirms a forward into `to_chat` (chat-picker selection).
     pub fn forward_to(&mut self, to_chat: i64) {
-        let Some(row) = self.forward_pick.take() else {
+        let Some(msg_id) = self.forward_pick.take() else {
             return;
         };
-        let from_chat = match self.open_chat {
-            Some(id) => id,
-            None => return,
+        let Some(from_chat) = self.open_chat else {
+            return;
         };
-        if let Some(m) = self.messages.get(row) {
+        if self.messages.iter().any(|m| m.id == msg_id) {
             let _ = self.req_tx.send(Request::ForwardMessage {
                 from_chat,
-                msg_id: m.id,
+                msg_id,
                 to_chat,
             });
         }
@@ -1771,9 +1874,20 @@ impl State {
         if let Some(menu) = self.context_menu.take() {
             self.invalidate_layout();
             if let Some(m) = self.messages.get(menu.row) {
+                if self.editing.is_none() {
+                    self.edit_draft = Some(std::mem::take(&mut self.composer));
+                }
                 self.editing = Some(m.id);
                 self.composer = m.text.clone();
             }
+        }
+    }
+
+    fn restore_edit_draft(&mut self) {
+        if self.editing.take().is_some() {
+            self.composer = self.edit_draft.take().unwrap_or_default();
+        } else {
+            self.edit_draft = None;
         }
     }
 
@@ -1804,9 +1918,9 @@ impl State {
             id: self.open_chat.unwrap_or(0),
             msg_id: m.id,
         });
-        self.messages.retain(|x| x.id != m.id);
+        self.retain_message_stores(&[m.id]);
         if self.editing == Some(m.id) {
-            self.editing = None;
+            self.restore_edit_draft();
         }
         if self.pinned_id == Some(m.id) {
             self.pinned_id = None;
@@ -1830,14 +1944,14 @@ impl State {
         });
         // Optimistic: the authoritative `PinnedMessage` echo confirms.
         self.pinned_id = pin.then_some(m.id);
-        for x in &mut self.messages {
+        self.mutate_message_stores(|x| {
             if x.id == m.id {
                 x.pinned = pin;
             } else if pin {
                 // Only one banner at a time (Telegram's latest-pin behaviour).
                 x.pinned = false;
             }
-        }
+        });
         self.invalidate_layout();
     }
 
@@ -1855,6 +1969,7 @@ impl State {
             return;
         };
         self.react_row = Some(menu.row);
+        self.react_msg_id = self.messages.get(menu.row).map(|m| m.id);
         self.react_picker = false;
         self.invalidate_layout();
     }
@@ -1863,15 +1978,15 @@ impl State {
     /// the message under the strip, then close it. The chip is echoed
     /// optimistically so it appears immediately, before the server round-trip.
     pub fn react(&mut self, emoji: &str) {
-        let Some(row) = self.react_row.take() else {
+        self.react_row = None;
+        let Some(msg_id) = self.react_msg_id.take() else {
             return;
         };
         self.react_picker = false;
-        let Some(m) = self.messages.get(row) else {
+        let Some(row) = self.messages.iter().position(|m| m.id == msg_id) else {
             self.invalidate_layout();
             return;
         };
-        let msg_id = m.id;
 
         // Optimistic local toggle (added if not already chosen by us, removed
         // otherwise), mirroring the server's reaction semantics.
@@ -1880,23 +1995,20 @@ impl State {
             count: 1,
             chosen: true,
         };
-        // Remove the chip if we had already reacted with this emoji.
-        if let Some(m) = self.messages.get_mut(row) {
-            let already = m.reactions.iter().any(|c| c.emoji == emoji && c.chosen);
+        let already = self.messages[row]
+            .reactions
+            .iter()
+            .any(|c| c.emoji == emoji && c.chosen);
+        self.mutate_message_stores(|m| {
+            if m.id != msg_id {
+                return;
+            }
             if already {
                 m.reactions.retain(|c| c.emoji != emoji);
             } else {
-                merge_reactions(&mut m.reactions, &[chip.clone()]);
+                merge_reactions(&mut m.reactions, std::slice::from_ref(&chip));
             }
-        }
-        if let Some(m) = self.topic_all_messages.iter_mut().find(|m| m.id == msg_id) {
-            let already = m.reactions.iter().any(|c| c.emoji == emoji && c.chosen);
-            if already {
-                m.reactions.retain(|c| c.emoji != emoji);
-            } else {
-                merge_reactions(&mut m.reactions, &[chip.clone()]);
-            }
-        }
+        });
 
         let _ = self.req_tx.send(Request::SendReaction {
             id: self.open_chat.unwrap_or(0),
@@ -1909,6 +2021,7 @@ impl State {
     /// Close the reaction strip (and any expanded picker) without reacting.
     pub fn close_react(&mut self) {
         if self.react_row.take().is_some() || self.react_picker {
+            self.react_msg_id = None;
             self.react_picker = false;
             self.invalidate_layout();
         }
@@ -2090,6 +2203,13 @@ impl State {
         });
     }
 
+    fn reset_schedule(&mut self) {
+        self.schedule_at = None;
+        self.schedule_popup = false;
+        self.schedule_custom_edit = false;
+        self.schedule_custom_input.clear();
+    }
+
     /// Opens/closes the composer's schedule popover.
     pub fn toggle_schedule_popup(&mut self) {
         self.schedule_popup = !self.schedule_popup;
@@ -2265,24 +2385,104 @@ impl State {
         }
     }
 
+    fn preserve_local_metadata(row: &mut MsgRow, old: &MsgRow) {
+        row.read |= old.read;
+        if row.photo_path.is_none() {
+            row.photo_path = old.photo_path.clone();
+        }
+        if row.doc_path.is_none() {
+            row.doc_path = old.doc_path.clone();
+        }
+        if row.sticker_path.is_none() {
+            row.sticker_path = old.sticker_path.clone();
+        }
+    }
+
+    /// Replaces server-known rows with a fresh snapshot while retaining local
+    /// pending rows and metadata learned through live events.
+    fn reconcile_snapshot(rows: &mut Vec<MsgRow>, snapshot: Vec<MsgRow>) {
+        let previous = std::mem::take(rows);
+        let mut reconciled = snapshot;
+        for old in previous {
+            if old.id == 0 {
+                let echoed = reconciled.iter_mut().find(|row| {
+                    (row.random_id.is_some() && row.random_id == old.random_id)
+                        || (row.upload_token.is_some() && row.upload_token == old.upload_token)
+                });
+                if let Some(row) = echoed {
+                    Self::preserve_local_metadata(row, &old);
+                    row.uploading = None;
+                } else {
+                    Self::merge_new_message(&mut reconciled, old);
+                }
+            } else if let Some(row) = reconciled.iter_mut().find(|row| row.id == old.id) {
+                Self::preserve_local_metadata(row, &old);
+            }
+        }
+        *rows = reconciled;
+    }
+
+    /// Applies an in-place update to the visible history, the full history,
+    /// and every on-demand topic cache holding a clone of the same message.
+    fn mutate_message_stores(&mut self, mut update: impl FnMut(&mut MsgRow)) {
+        self.messages
+            .iter_mut()
+            .chain(self.topic_all_messages.iter_mut())
+            .for_each(&mut update);
+        for thread in self.topic_messages.values_mut() {
+            thread.iter_mut().for_each(&mut update);
+        }
+    }
+
+    fn retain_message_stores(&mut self, ids: &[i32]) {
+        self.messages.retain(|m| !ids.contains(&m.id));
+        self.topic_all_messages.retain(|m| !ids.contains(&m.id));
+        for thread in self.topic_messages.values_mut() {
+            thread.retain(|m| !ids.contains(&m.id));
+        }
+    }
+
+    fn insert_local_message(&mut self, row: MsgRow) {
+        Self::merge_new_message(&mut self.topic_all_messages, row.clone());
+        if let Some(root) = self.topic_selected {
+            if Self::topic_in_thread(&row, root) {
+                if let Some(thread) = self.topic_messages.get_mut(&root) {
+                    Self::merge_new_message(thread, row.clone());
+                }
+            }
+        }
+        if self
+            .topic_selected
+            .is_none_or(|root| Self::topic_in_thread(&row, root))
+        {
+            Self::merge_new_message(&mut self.messages, row);
+        }
+    }
+
     /// Merges an incoming message (as a fresh [`MsgRow`], paths unset) into
     /// a row store: updates a known id, dedupes the optimistic `id == 0`
     /// send, or appends.
     fn merge_new_message(rows: &mut Vec<MsgRow>, row: MsgRow) {
-        if let Some(m) = rows.iter_mut().find(|m| m.id == row.id) {
-            m.text = row.text;
-            m.out = row.out;
-            m.photo = row.photo;
-            m.doc = row.doc;
-            m.sticker = row.sticker;
-            m.reply_to = row.reply_to;
-            m.reply_to_top = row.reply_to_top;
-            m.forwarded_from = row.forwarded_from;
-            m.uploading = None;
-        } else if let Some(i) = rows
-            .iter()
-            .position(|m| m.id == 0 && (m.text == row.text || (m.uploading.is_some() && row.out)))
-        {
+        if row.id != 0 {
+            if let Some(m) = rows.iter_mut().find(|m| m.id == row.id) {
+                m.text = row.text;
+                m.custom_emoji = row.custom_emoji;
+                m.out = row.out;
+                m.photo = row.photo;
+                m.doc = row.doc;
+                m.sticker = row.sticker;
+                m.reply_to = row.reply_to;
+                m.reply_to_top = row.reply_to_top;
+                m.forwarded_from = row.forwarded_from;
+                m.uploading = None;
+                return;
+            }
+        }
+        if let Some(i) = rows.iter().position(|m| {
+            m.id == 0
+                && ((row.random_id.is_some() && m.random_id == row.random_id)
+                    || (row.upload_token.is_some() && m.upload_token == row.upload_token))
+        }) {
             let m = &mut rows[i];
             let optimistic = std::mem::replace(m, row);
             m.photo = optimistic.photo.or(m.photo.take());
@@ -2292,9 +2492,27 @@ impl State {
             m.doc_path = optimistic.doc_path;
             m.sticker_path = optimistic.sticker_path;
             m.uploading = None;
-        } else {
-            rows.push(row);
+            let row = rows.remove(i);
+            let pos = rows.iter().position(|m| {
+                m.id == 0 || (row.date, row.id) < (m.date, m.id)
+            });
+            rows.insert(pos.unwrap_or(rows.len()), row);
+            return;
         }
+
+        // Pending local rows have no server timestamp and stay at the
+        // bottom. Server rows insert by their chronological key rather
+        // than assuming every live event is newer than loaded history.
+        let pos = rows.iter().position(|m| {
+            if row.id == 0 {
+                false
+            } else if m.id == 0 {
+                true
+            } else {
+                (row.date, row.id) < (m.date, m.id)
+            }
+        });
+        rows.insert(pos.unwrap_or(rows.len()), row);
     }
 
     /// Chips-bar visibility: forum chats with a loaded topic list only
@@ -2323,6 +2541,8 @@ impl State {
             return;
         }
         self.topic_selected = root;
+        self.scroll_offset = 0.0;
+        self.scroll_target = None;
         self.apply_topic_filter();
         // A topic's posts may lie beyond the loaded chat-history slice, in
         // which case filtering it yields nothing. Fetch the thread on demand
@@ -2397,7 +2617,9 @@ impl State {
             let _ = self.req_tx.send(Request::GetMe);
         }
         let _ = self.req_tx.send(Request::GetSessions);
-        self.cache_bytes = Some(crate::network::cache_bytes_on_disk());
+        self.cache_bytes = Some(self.paths.as_ref().map_or(0, |p| {
+            crate::network::dir_size_bytes(&p.data())
+        }));
     }
 
     /// Closes the settings sheet (✕ or Escape).
@@ -2523,6 +2745,7 @@ impl State {
         // Conversations.
         self.dialogs.clear();
         self.dialog_short.clear();
+        self.seen_live_messages.clear();
         self.messages.clear();
         self.open_chat = None;
         self.chat_title.clear();
@@ -2533,11 +2756,14 @@ impl State {
         self.scroll_to_bottom = false;
         // Overlays + one-shot interactions.
         self.context_menu = None;
+        self.react_row = None;
+        self.react_msg_id = None;
+        self.react_picker = false;
         self.editing = None;
+        self.edit_draft = None;
         self.composer.clear();
         self.drafts.clear();
-        self.schedule_at = None;
-        self.schedule_popup = false;
+        self.reset_schedule();
         self.privacy.clear();
         self.viewer = None;
         self.reply_target = None;
@@ -2548,7 +2774,9 @@ impl State {
         self.kick_confirm = None;
         self.admin_menu = None;
         self.admin_confirm = None;
+        self.admin_self_id = None;
         self.muted = false;
+        self.blocked = false;
         self.topic_reset();
         self.pinned_id = None;
         self.create_menu_open = false;
@@ -2569,6 +2797,8 @@ impl State {
         self.search_query.clear();
         self.search_hits.clear();
         self.search_pending = false;
+        self.search_request_id = None;
+        self.pending_jump_id = None;
         self.scroll_target = None;
         // Settings panel (profile/sessions inputs).
         self.settings_open = false;
@@ -2599,7 +2829,9 @@ impl State {
             .0
             .store(self.notifications_on, Ordering::SeqCst);
         if self.persist_ui {
-            write_notifications_at(&notifications_path(), self.notifications_on);
+            if let Some(paths) = &self.paths {
+                write_notifications_at(&paths.notifications(), self.notifications_on);
+            }
         }
     }
 
@@ -2639,7 +2871,17 @@ impl State {
             return;
         };
         // Optimistic local row (id = 0, merged by the echo).
-        self.messages.push(MsgRow {
+        let random_id = match tg::session::random_account_id() {
+            Ok(id) => id as i64,
+            Err(error) => {
+                self.status = format!("Could not generate a send id: {error}");
+                return;
+            }
+        };
+        self.insert_local_message(MsgRow {
+            reply_to: self.topic_selected,
+            reply_to_top: self.topic_selected,
+            random_id: Some(random_id),
             sticker: Some(StickerMeta { alt }),
             ..MsgRow::text(0, String::new(), 0, true)
         });
@@ -2647,6 +2889,7 @@ impl State {
             id,
             doc_id,
             access_hash,
+            random_id,
         });
         self.sticker_picker_open = false;
         self.scroll_to_bottom = true;
@@ -2665,22 +2908,36 @@ impl State {
                 msg_id,
                 text: text.clone(),
             });
-            for m in &mut self.messages {
+            self.mutate_message_stores(|m| {
                 if m.id == msg_id {
                     m.text = text.clone();
+                    m.code.clear();
+                    m.custom_emoji.clear();
                 }
-            }
+            });
+            self.composer = self.edit_draft.take().unwrap_or_default();
+            self.scroll_to_bottom = true;
+            self.invalidate_layout();
+            return;
         } else if let Some(id) = self.open_chat {
-            let reply_to = self.reply_target.take().map(|r| r.msg_id);
             // Optimistic local send: the id and date are unknown (incoming
             // updates will provide them). Kept in the full history and in
             // the topic-filtered view alike.
+            let random_id = match tg::session::random_account_id() {
+                Ok(id) => id as i64,
+                Err(error) => {
+                    self.status = format!("Could not generate a send id: {error}");
+                    return;
+                }
+            };
+            let reply_to = self.reply_target.take().map(|r| r.msg_id);
             let row = MsgRow {
-                reply_to,
+                reply_to: reply_to.or(self.topic_selected),
+                reply_to_top: self.topic_selected,
+                random_id: Some(random_id),
                 ..MsgRow::text(0, text.clone(), 0, true)
             };
-            self.topic_all_messages.push(row.clone());
-            self.messages.push(row);
+            self.insert_local_message(row);
             match self.topic_selected {
                 // Plain post into the selected topic thread. Replies to a
                 // specific message keep the plain path: the server lands a
@@ -2690,6 +2947,7 @@ impl State {
                         id,
                         text,
                         topic_root: root,
+                        random_id,
                     });
                 }
                 _ => {
@@ -2700,12 +2958,11 @@ impl State {
                             text,
                             reply_to,
                             schedule_at: self.schedule_at,
+                            random_id,
                         });
-                    // The pending schedule (if any) is consumed by this send.
-                    self.schedule_at = None;
-                    self.schedule_popup = false;
                 }
             }
+            self.reset_schedule();
             self.typing = false;
         }
         if let Some(id) = self.open_chat {
@@ -2777,7 +3034,8 @@ impl State {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.messages.push(MsgRow {
+        self.insert_local_message(MsgRow {
+            reply_to_top: self.topic_selected,
             doc: (!is_photo).then_some(crate::bridge::DocMeta {
                 name: name.clone(),
                 size: 0,
@@ -2872,22 +3130,32 @@ impl State {
     /// Open a chat.
     pub fn open_chat(&mut self, id: i64) {
         crate::audio::stop();
+        self.restore_edit_draft();
         // Persist the outgoing draft of the chat we're leaving (if any) before
         // the composer is reset, then restore the target chat's draft.
         let prev = self.open_chat;
         self.save_draft_if_open(prev);
+        self.reset_schedule();
         self.playing_voice = None;
         self.voice_playing = false;
         self.voice_elapsed = 0.0;
         self.voice_sim = false;
         self.voice_sim_started = None;
         self.open_chat = Some(id);
+        if self.search_mode == Some(SearchMode::InChat) {
+            self.search_request_id = None;
+            self.search_pending = false;
+        }
         self.messages.clear();
+        self.scroll_offset = 0.0;
+        self.scroll_target = None;
+        self.typing = false;
         self.loading = true;
         self.chat_title.clear();
         self.editing = None;
         self.context_menu = None;
         self.react_row = None;
+        self.react_msg_id = None;
         self.react_picker = false;
         self.reply_target = None;
         self.forward_pick = None;
@@ -2903,12 +3171,16 @@ impl State {
         self.kick_confirm = None;
         self.admin_menu = None;
         self.admin_confirm = None;
+        self.admin_self_id = None;
         self.muted = false;
+        self.blocked = false;
         self.topic_reset();
         self.emoji_panel_open = false;
         self.sticker_picker_open = false;
         if self.persist_ui {
-            write_last_chat_at(&last_chat_path(), Some(id));
+            if let Some(paths) = &self.paths {
+                write_last_chat_at(&paths.last_chat(), Some(id));
+            }
         }
         let _ = self.req_tx.send(Request::OpenChat { id });
         let _ = self.req_tx.send(Request::MarkRead { id });
@@ -2921,12 +3193,20 @@ impl State {
     /// Back to the chat list: closes the open chat and clears the
     /// conversation-scoped state (also forgets the `last-chat` marker).
     pub fn close_chat(&mut self) {
+        self.restore_edit_draft();
         self.save_draft_if_open(self.open_chat);
+        self.reset_schedule();
         self.open_chat = None;
         self.composer.clear();
         self.messages.clear();
+        self.scroll_offset = 0.0;
+        self.scroll_target = None;
+        self.typing = false;
         self.editing = None;
         self.context_menu = None;
+        self.react_row = None;
+        self.react_msg_id = None;
+        self.react_picker = false;
         self.pinned_id = None;
         self.info_open = false;
         self.chat_info = None;
@@ -2934,12 +3214,16 @@ impl State {
         self.kick_confirm = None;
         self.admin_menu = None;
         self.admin_confirm = None;
+        self.admin_self_id = None;
         self.muted = false;
+        self.blocked = false;
         self.topic_reset();
         self.emoji_panel_open = false;
         self.sticker_picker_open = false;
         if self.persist_ui {
-            write_last_chat_at(&last_chat_path(), None);
+            if let Some(paths) = &self.paths {
+                write_last_chat_at(&paths.last_chat(), None);
+            }
         }
         self.invalidate_layout();
     }
@@ -2956,6 +3240,7 @@ impl State {
         self.search_mode = Some(mode);
         self.search_hits.clear();
         self.search_pending = false;
+        self.search_request_id = None;
     }
 
     /// Closes the search UI (Escape, ✕, or after jumping to a result).
@@ -2964,28 +3249,33 @@ impl State {
         self.search_query.clear();
         self.search_hits.clear();
         self.search_pending = false;
-        self.pending_jump_id = None;
+        self.search_request_id = None;
     }
 
     /// The search field changed: update the query and re-run (the network
     /// layer throttles identical queries).
     pub fn search_changed(&mut self, query: String) {
-        self.search_query = query.clone();
-        let q = query.trim();
-        if q.is_empty() {
+        self.search_query = query;
+        let query = self.search_query.trim().to_string();
+        if query.is_empty() {
             self.search_hits.clear();
             self.search_pending = false;
+            self.search_request_id = None;
             return;
         }
-        self.search_pending = true;
         let id = match self.search_mode {
             Some(SearchMode::Global) => None,
             Some(SearchMode::InChat) => self.open_chat,
             None => return,
         };
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let request_id = self.next_request_id;
+        self.search_request_id = Some(request_id);
+        self.search_pending = true;
         let _ = self.req_tx.send(Request::Search {
             id,
-            query: q.to_string(),
+            query,
+            request_id,
         });
     }
 
@@ -2999,8 +3289,13 @@ impl State {
             if let Some(y) = self.message_top_of(hit.row.id) {
                 self.scroll_to_bottom = false;
                 self.scroll_target = Some(y);
+            } else if self.messages.iter().any(|m| m.id == hit.row.id) {
+                // Loaded, but the layout cache is cold: retain the id until
+                // the post-view scroll handoff can resolve its new metrics.
+                self.pending_jump_id = Some(hit.row.id);
+                self.scroll_to_bottom = false;
             } else {
-                // Not in the loaded window (or cache cold): head to bottom.
+                // Outside the loaded history window: head to bottom.
                 self.scroll_to_bottom = true;
             }
             self.close_search();
@@ -3009,8 +3304,8 @@ impl State {
         }
         // Different chat: open it; if the message is not in the (capped)
         // history the scroll naturally lands at the bottom.
-        self.pending_jump_id = Some(hit.row.id);
         self.open_chat(hit.chat_id);
+        self.pending_jump_id = Some(hit.row.id);
         self.close_search();
     }
 
@@ -3040,15 +3335,19 @@ impl State {
     /// scrollable scroll). Also resolves `pending_jump_id` once the history
     /// arrived.
     pub fn take_scroll_target(&mut self) -> Option<f32> {
+        // The shell calls this after building the view, when a cold layout
+        // cache has finally been rebuilt for the newly arrived history.
+        self.resolve_pending_jump();
         self.scroll_target.take()
     }
 
     /// After `open_chat`, `Messages` arrives: try to resolve a pending jump.
     fn resolve_pending_jump(&mut self) {
-        let Some(id) = self.pending_jump_id.take() else {
+        let Some(id) = self.pending_jump_id else {
             return;
         };
         if let Some(y) = self.message_top_of(id) {
+            self.pending_jump_id = None;
             self.scroll_to_bottom = false;
             self.scroll_target = Some(y);
         }
@@ -3059,7 +3358,7 @@ impl State {
         if self.context_menu.take().is_some() {
             self.invalidate_layout();
         }
-        self.editing = None;
+        self.restore_edit_draft();
     }
 }
 
@@ -3354,16 +3653,52 @@ mod tests {
     #[test]
     fn edit_flows_back_into_the_row_and_sends_request() {
         let (mut state, mut req_rx) = demo_state();
+        state.messages[1].code = vec![crate::bridge::CodeSpan {
+            start: 0,
+            end: "mine".len(),
+            block: None,
+        }];
+        state.topic_all_messages = state.messages.clone();
         state.editing = Some(2);
-        state.composer = "edited".into();
+        state.composer = "edited 😀".into();
         state.submit();
-        assert_eq!(state.messages[1].text, "edited");
+        assert_eq!(state.messages[1].text, "edited 😀");
+        assert!(state.messages[1].code.is_empty());
+        assert!(state.topic_all_messages[1].code.is_empty());
         assert!(state.editing.is_none());
         let reqs = drain(&mut req_rx);
         assert!(matches!(
             reqs.last(),
-            Some(Request::EditMessage { id: 42, msg_id: 2, text }) if text == "edited"
+            Some(Request::EditMessage { id: 42, msg_id: 2, text }) if text == "edited 😀"
         ));
+    }
+
+    #[test]
+    fn live_messages_insert_in_chronological_order() {
+        let (mut state, _) = demo_state();
+        state.messages.push(MsgRow::text(0, "pending", 0, true));
+        State::merge_new_message(&mut state.messages, MsgRow::text(3, "middle", 150, false));
+        assert_eq!(
+            state.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 3, 2, 0]
+        );
+    }
+
+    #[test]
+    fn correlated_echo_takes_its_server_chronological_position() {
+        let (mut state, _) = demo_state();
+        state.messages.push(MsgRow {
+            random_id: Some(10),
+            ..MsgRow::text(0, "pending", 0, true)
+        });
+        State::merge_new_message(&mut state.messages, MsgRow {
+            random_id: Some(10),
+            ..MsgRow::text(3, "sent", 150, true)
+        });
+        assert_eq!(
+            state.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
     }
 
     #[test]
@@ -3375,6 +3710,7 @@ mod tests {
             id: 3,
             text: "hey".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 300,
             out: false,
             photo: None,
@@ -3385,6 +3721,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         assert_eq!(state.messages.len(), 3);
@@ -3401,6 +3739,7 @@ mod tests {
             id: 13,
             text: "hi".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 0,
             out: false,
             photo: None,
@@ -3411,6 +3750,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         // The user is looking at this chat: the incoming message must be
@@ -3439,6 +3780,7 @@ mod tests {
             id: 9,
             text: "ping".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 0,
             out: false,
             photo: None,
@@ -3449,6 +3791,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         let reqs = drain(&mut req_rx);
@@ -3516,6 +3860,7 @@ mod tests {
             id: 9,
             text: "ping".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 400,
             out: false,
             photo: None,
@@ -3526,6 +3871,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         // The open chat's rows must be untouched.
@@ -3546,13 +3893,19 @@ mod tests {
         // Optimistic local row was added.
         assert_eq!(state.messages.len(), 3);
         assert_eq!(state.messages.last().unwrap().id, 0);
+        let random_id = state.messages.last().unwrap().random_id;
+        let custom = tg::custom_emoji::CustomEmojiEntity {
+            range: 0..5,
+            document_id: 99,
+        };
 
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
             id: 777,
             text: "hello".into(),
             code: vec![],
-            date: 0,
+            custom_emoji: vec![custom.clone()],
+            date: 300,
             out: true,
             photo: None,
             doc: None,
@@ -3562,11 +3915,23 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id,
+            upload_token: None,
             sticker: None,
         });
-        // The update merged with the optimistic row: no duplicate.
+        // The update merged with the optimistic row: no duplicate, and the
+        // server-provided custom emoji span survives random-id correlation.
         assert_eq!(state.messages.len(), 3);
         assert_eq!(state.messages.last().unwrap().id, 777);
+        assert_eq!(state.messages.last().unwrap().custom_emoji, vec![custom]);
+        state.on_message(UiMessage::CustomEmojiReady {
+            document_id: 99,
+            path: "/tmp/custom.tgs".into(),
+        });
+        assert_eq!(
+            state.custom_emoji_path(99).as_deref(),
+            Some(std::path::Path::new("/tmp/custom.tgs"))
+        );
     }
 
     #[test]
@@ -3582,7 +3947,9 @@ mod tests {
         }];
         state.on_message(UiMessage::ChatRead { id: 42 });
         assert_eq!(state.dialogs[0].unread, 0);
-        assert!(state.messages.iter().all(|m| !m.out || m.read));
+        // Read receipts are only confirmed by `OutboxRead`; the badge update
+        // must not mark our outgoing rows read on the strength of a list event.
+        assert!(state.messages.iter().filter(|m| m.out).all(|m| !m.read));
     }
 
     #[test]
@@ -3637,6 +4004,45 @@ mod tests {
     }
 
     #[test]
+    fn non_open_dialog_updates_are_idempotent_and_monotonic() {
+        let (mut state, _) = demo_state();
+        state.open_chat = None;
+        state.dialogs = vec![ChatRow {
+            id: 7,
+            title: "Other".into(),
+            subtitle: "newest".into(),
+            date: 400,
+            unread: 1,
+            avatar_path: None,
+        }];
+        let event = UiMessage::NewMessage {
+            chat_id: 7,
+            id: 9,
+            text: "older".into(),
+            code: vec![],
+            custom_emoji: vec![],
+            date: 300,
+            out: false,
+            photo: None,
+            doc: None,
+            sticker: None,
+            reply_to: None,
+            reply_to_top: None,
+            forwarded_from: None,
+            sender_name: None,
+            sender_id: None,
+            reactions: vec![],
+            random_id: None,
+            upload_token: None,
+        };
+        state.on_message(event.clone());
+        state.on_message(event);
+        assert_eq!(state.dialogs[0].unread, 2);
+        assert_eq!(state.dialogs[0].subtitle, "newest");
+        assert_eq!(state.dialogs[0].date, 400);
+    }
+
+    #[test]
     fn new_message_in_list_view_updates_the_list() {
         let (mut state, _) = demo_state();
         state.open_chat = None;
@@ -3653,6 +4059,7 @@ mod tests {
             id: 9,
             text: "ping".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 400,
             out: false,
             photo: None,
@@ -3663,6 +4070,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
             sticker: None,
         });
         assert_eq!(state.dialogs[0].subtitle, "ping");
@@ -3687,6 +4096,42 @@ mod tests {
     }
 
     #[test]
+    fn edit_cancel_and_submit_restore_the_displaced_draft() {
+        let (mut state, _) = demo_state();
+        state.composer = "unfinished draft".into();
+        state.open_context(1);
+        state.context_edit();
+        assert_eq!(state.composer, "mine");
+        state.escape();
+        assert_eq!(state.composer, "unfinished draft");
+
+        state.open_context(1);
+        state.context_edit();
+        state.composer = "replacement".into();
+        state.submit();
+        assert_eq!(state.composer, "unfinished draft");
+        assert_eq!(state.messages[1].text, "replacement");
+    }
+
+    #[test]
+    fn back_and_delete_restore_the_displaced_edit_draft() {
+        let (mut state, _) = demo_state();
+        state.composer = "draft".into();
+        state.open_context(1);
+        state.context_edit();
+        state.back();
+        assert_eq!(state.composer, "draft");
+        assert_eq!(state.editing, None);
+
+        state.open_context(1);
+        state.context_edit();
+        state.open_context(1);
+        state.context_delete();
+        assert_eq!(state.composer, "draft");
+        assert_eq!(state.editing, None);
+    }
+
+    #[test]
     fn reply_armed_then_sent_with_the_message() {
         let (mut state, mut req_rx) = demo_state();
         state.open_context(0); // incoming row
@@ -3699,7 +4144,7 @@ mod tests {
         let reqs = drain(&mut req_rx);
         assert!(matches!(
             reqs.last(),
-            Some(Request::SendMessage { id: _, reply_to: Some(1), text, schedule_at: _ }) if text == "ma réponse"
+            Some(Request::SendMessage { id: _, reply_to: Some(1), text, schedule_at: _, .. }) if text == "ma réponse"
         ));
         let last = state.messages.last().unwrap();
         assert_eq!(last.reply_to, Some(1));
@@ -3793,7 +4238,7 @@ mod tests {
         }];
         state.open_context(1); // forward my own message (id 2)
         state.context_forward();
-        assert_eq!(state.forward_pick, Some(1));
+        assert_eq!(state.forward_pick, Some(2));
 
         state.forward_to(7);
         let reqs = drain(&mut req_rx);
@@ -3806,6 +4251,28 @@ mod tests {
             })
         ));
         assert!(state.forward_pick.is_none(), "picker closes after send");
+    }
+
+    #[test]
+    fn forward_and_reaction_survive_row_reordering() {
+        let (mut state, mut req_rx) = demo_state();
+        state.open_context(1);
+        state.context_forward();
+        state.messages.insert(0, MsgRow::text(9, "older", 50, false));
+        state.forward_to(7);
+        assert!(drain(&mut req_rx).iter().any(|r| matches!(
+            r,
+            Request::ForwardMessage { msg_id: 2, .. }
+        )));
+
+        state.open_context(2);
+        state.context_react();
+        state.messages.insert(0, MsgRow::text(8, "older still", 40, false));
+        state.react("👍");
+        assert!(drain(&mut req_rx).iter().any(|r| matches!(
+            r,
+            Request::SendReaction { msg_id: 2, .. }
+        )));
     }
 
     #[test]
@@ -3851,6 +4318,7 @@ mod tests {
             id: 777,
             text: String::new(),
             code: vec![],
+            custom_emoji: vec![],
             date: 500,
             out: true,
             photo: Some((640, 480)),
@@ -3861,12 +4329,28 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: Some(token),
             sticker: None,
         });
         assert_eq!(state.messages.len(), 3, "echo merges, no duplicate");
         let merged = state.messages.last().unwrap();
         assert_eq!(merged.id, 777);
         assert_eq!(merged.uploading, None);
+    }
+
+    #[test]
+    fn failed_media_send_removes_only_its_optimistic_row() {
+        let (mut state, _) = demo_state();
+        state.send_media("/tmp/first.png".into());
+        state.send_media("/tmp/second.png".into());
+        let token = state.messages.iter().find_map(|m| m.upload_token).unwrap();
+
+        state.on_message(UiMessage::UploadFailed { chat_id: 42, token });
+
+        assert_eq!(state.messages.len(), 3);
+        assert!(state.messages.iter().all(|m| m.upload_token != Some(token)));
+        assert!(state.messages.iter().any(|m| m.upload_token.is_some()));
     }
 
     #[test]
@@ -3892,18 +4376,20 @@ mod tests {
         let (mut state, mut req_rx) = demo_state();
         state.open_search(SearchMode::InChat);
         assert!(state.search_open());
-        state.search_changed("weekend".into());
+        state.search_changed("  weekend  ".into());
+        let request_id = state.search_request_id.unwrap();
 
         let reqs = drain(&mut req_rx);
         assert!(matches!(
             reqs.last(),
-            Some(Request::Search { id: Some(42), query }) if query == "weekend"
+            Some(Request::Search { id: Some(42), query, .. }) if query == "weekend"
         ));
 
-        // A matching result lands in the list.
+        // A matching result lands in the list despite input whitespace.
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "weekend".into(),
+            request_id,
             hits: vec![SearchHit {
                 chat_id: 42,
                 chat_title: "Camille".into(),
@@ -3912,6 +4398,35 @@ mod tests {
         });
         assert_eq!(state.search_hits.len(), 1);
         assert_eq!(state.search_hits[0].row.id, 77);
+    }
+
+    #[test]
+    fn stale_search_request_cannot_clear_pending_or_replace_hits() {
+        let (mut state, _) = demo_state();
+        state.open_search(SearchMode::InChat);
+        state.search_changed("first".into());
+        let first = state.search_request_id.unwrap();
+        state.search_changed("second".into());
+        let second = state.search_request_id.unwrap();
+        state.on_message(UiMessage::SearchResults {
+            id: Some(42),
+            query: "first".into(),
+            request_id: first,
+            hits: vec![SearchHit {
+                chat_id: 42,
+                chat_title: "Chat".into(),
+                row: MsgRow::text(1, "stale", 1, false),
+            }],
+        });
+        assert!(state.search_pending);
+        assert!(state.search_hits.is_empty());
+        state.on_message(UiMessage::SearchResults {
+            id: Some(42),
+            query: "second".into(),
+            request_id: second,
+            hits: vec![],
+        });
+        assert!(!state.search_pending);
     }
 
     #[test]
@@ -3927,6 +4442,7 @@ mod tests {
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
             query: "foo".into(),
+            request_id: 0,
             hits: vec![],
         });
         assert!(state.search_hits.is_empty());
@@ -3939,9 +4455,12 @@ mod tests {
         crate::messages_list(&state, 800.0, 600.0);
 
         state.open_search(SearchMode::InChat);
+        state.search_changed("incoming".into());
+        let request_id = state.search_request_id.unwrap();
         state.on_message(UiMessage::SearchResults {
             id: Some(42),
-            query: "".into(),
+            query: "incoming".into(),
+            request_id,
             hits: vec![SearchHit {
                 chat_id: 42,
                 chat_title: "Camille".into(),
@@ -3958,9 +4477,12 @@ mod tests {
     fn global_hit_opens_the_target_chat() {
         let (mut state, mut req_rx) = demo_state();
         state.open_search(SearchMode::Global);
+        state.search_changed("ping".into());
+        let request_id = state.search_request_id.unwrap();
         state.on_message(UiMessage::SearchResults {
             id: None,
-            query: "".into(),
+            query: "ping".into(),
+            request_id,
             hits: vec![SearchHit {
                 chat_id: 7,
                 chat_title: "Autre".into(),
@@ -3971,7 +4493,36 @@ mod tests {
         // Left the search UI and opened the other chat (OpenChat + MarkRead).
         assert!(!state.search_open());
         let reqs = drain(&mut req_rx);
-        assert!(matches!(reqs.first(), Some(Request::OpenChat { id: 7 })));
+        assert!(reqs.iter().any(|r| matches!(r, Request::OpenChat { id: 7 })));
+    }
+
+    #[test]
+    fn global_jump_survives_open_close_and_cold_layout() {
+        let (mut state, _) = demo_state();
+        state.open_search(SearchMode::Global);
+        state.search_changed("ping".into());
+        let request_id = state.search_request_id.unwrap();
+        state.on_message(UiMessage::SearchResults {
+            id: None,
+            query: "ping".into(),
+            request_id,
+            hits: vec![SearchHit {
+                chat_id: 7,
+                chat_title: "Other".into(),
+                row: MsgRow::text(9, "ping", 400, false),
+            }],
+        });
+        state.click_search_hit(0);
+        assert_eq!(state.pending_jump_id, Some(9));
+        state.on_message(UiMessage::Messages {
+            id: 7,
+            title: "Other".into(),
+            rows: vec![MsgRow::text(9, "ping", 400, false)],
+        });
+        assert_eq!(state.pending_jump_id, Some(9), "cold cache retains the target");
+        crate::messages_list(&state, 800.0, 600.0);
+        assert!(state.take_scroll_target().is_some());
+        assert_eq!(state.pending_jump_id, None);
     }
 
     #[test]
@@ -3981,6 +4532,59 @@ mod tests {
         state.escape();
         assert!(!state.search_open());
         assert!(state.context_menu.is_none());
+    }
+
+    #[test]
+    fn connecting_clears_on_dialogs_login_and_errors() {
+        let (mut state, _) = demo_state();
+        state.authenticated = false;
+        state.on_message(UiMessage::Connecting);
+        assert!(state.connecting);
+        state.on_message(UiMessage::Error {
+            error: "connect failed".into(),
+            chat_id: None,
+            request_id: None,
+        });
+        assert!(!state.connecting);
+        state.on_message(UiMessage::Connecting);
+        state.on_message(UiMessage::Dialogs(vec![]));
+        assert!(!state.connecting);
+        state.on_message(UiMessage::Connecting);
+        state.on_message(UiMessage::LoginOk { name: "Me".into() });
+        assert!(!state.connecting);
+    }
+
+    #[test]
+    fn scoped_errors_do_not_finish_other_requests() {
+        let (mut state, _) = demo_state();
+        state.loading = true;
+        state.status = "unchanged".into();
+        state.on_message(UiMessage::Error {
+            error: "wrong chat".into(),
+            chat_id: Some(7),
+            request_id: None,
+        });
+        assert!(state.loading);
+        assert_eq!(state.status, "unchanged");
+        state.on_message(UiMessage::Error {
+            error: "history failed".into(),
+            chat_id: Some(42),
+            request_id: None,
+        });
+        assert!(!state.loading);
+        assert_eq!(state.status, "history failed");
+
+        state.open_search(SearchMode::InChat);
+        state.search_changed("first".into());
+        let first = state.search_request_id.unwrap();
+        state.search_changed("second".into());
+        state.on_message(UiMessage::Error {
+            error: "stale search".into(),
+            chat_id: Some(42),
+            request_id: Some(first),
+        });
+        assert!(state.search_pending);
+        assert_eq!(state.status, "history failed");
     }
 
     #[test]
@@ -4004,7 +4608,13 @@ mod tests {
     #[test]
     fn opening_a_chat_clears_messages_and_is_loading() {
         let (mut state, mut req_rx) = demo_state();
+        state.typing = true;
+        state.scroll_offset = 900.0;
+        state.scroll_target = Some(500.0);
         state.open_chat(7);
+        assert!(!state.typing, "typing belongs to the previous chat");
+        assert_eq!(state.scroll_offset, 0.0);
+        assert_eq!(state.scroll_target, None);
         // The good, so a regression like "click a chat → stuck on 'No
         // messages yet'" is caught: the chat is flagged as loading.
         assert_eq!(state.open_chat, Some(7));
@@ -4019,6 +4629,39 @@ mod tests {
         assert!(matches!(reqs[0], Request::OpenChat { id: 7 }));
         assert!(matches!(reqs[1], Request::MarkRead { id: 7 }));
         assert!(matches!(reqs[2], Request::GetTopics { id: 7 }));
+    }
+
+    #[test]
+    fn message_snapshots_preserve_local_progress_and_editing() {
+        let (mut state, _) = demo_state();
+        state.topic_all_messages = state.messages.clone();
+        state.topic_all_messages[1].read = true;
+        state.topic_all_messages[1].photo_path = Some("/tmp/cached.jpg".into());
+        state.topic_all_messages.push(MsgRow {
+            random_id: Some(10),
+            ..MsgRow::text(0, "pending text", 0, true)
+        });
+        state.topic_all_messages.push(MsgRow {
+            uploading: Some(0.4),
+            upload_token: Some(20),
+            ..MsgRow::text(0, "pending upload", 0, true)
+        });
+        state.editing = Some(2);
+        state.composer = "edit in progress".into();
+        state.on_message(UiMessage::Messages {
+            id: 42,
+            title: "Chat".into(),
+            rows: vec![
+                MsgRow::text(1, "incoming", 100, false),
+                MsgRow::text(2, "mine", 200, true),
+            ],
+        });
+        assert!(state.messages[1].read);
+        assert_eq!(state.messages[1].photo_path.as_deref(), Some("/tmp/cached.jpg"));
+        assert_eq!(state.editing, Some(2));
+        assert_eq!(state.composer, "edit in progress");
+        assert!(state.messages.iter().any(|m| m.random_id == Some(10)));
+        assert!(state.messages.iter().any(|m| m.uploading == Some(0.4)));
     }
 
     #[test]
@@ -4282,20 +4925,23 @@ mod tests {
     fn participants_kick_flow_with_inline_confirmation() {
         let (mut state, mut req_rx) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![
-            crate::bridge::ParticipantRow {
-                id: 2001,
-                name: "Camille".into(),
-                username: None,
-                role: crate::bridge::ParticipantRole::Creator,
-            },
-            crate::bridge::ParticipantRow {
-                id: 2002,
-                name: "Léo".into(),
-                username: None,
-                role: crate::bridge::ParticipantRole::Member,
-            },
-        ]));
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![
+                crate::bridge::ParticipantRow {
+                    id: 2001,
+                    name: "Camille".into(),
+                    username: None,
+                    role: crate::bridge::ParticipantRole::Creator,
+                },
+                crate::bridge::ParticipantRow {
+                    id: 2002,
+                    name: "Léo".into(),
+                    username: None,
+                    role: crate::bridge::ParticipantRole::Member,
+                },
+            ],
+        });
         assert_eq!(state.participants.len(), 2);
 
         // Click "remove" → arms the confirmation, no request yet.
@@ -4319,7 +4965,10 @@ mod tests {
         assert_eq!(state.participants.len(), 2);
 
         // Echo removes the row and clears the confirmation.
-        state.on_message(UiMessage::ParticipantKicked { user_id: 2002 });
+        state.on_message(UiMessage::ParticipantKicked {
+            chat_id: 42,
+            user_id: 2002,
+        });
         assert_eq!(state.participants.len(), 1);
         assert_eq!(state.kick_confirm, None);
 
@@ -4360,11 +5009,14 @@ mod tests {
     fn admin_menu_hidden_on_owner_and_self() {
         let (mut state, _) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![
-            part(2001, crate::bridge::ParticipantRole::Creator),
-            part(2002, crate::bridge::ParticipantRole::Member),
-            part(2003, crate::bridge::ParticipantRole::Admin),
-        ]));
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![
+                part(2001, crate::bridge::ParticipantRole::Creator),
+                part(2002, crate::bridge::ParticipantRole::Member),
+                part(2003, crate::bridge::ParticipantRole::Admin),
+            ],
+        });
 
         state.admin_open_menu(2001);
         assert_eq!(state.admin_menu, None, "the owner gets no menu");
@@ -4387,10 +5039,13 @@ mod tests {
     fn admin_promote_and_demote_fire_immediately() {
         let (mut state, mut req_rx) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![
-            part(2002, crate::bridge::ParticipantRole::Member),
-            part(2003, crate::bridge::ParticipantRole::Admin),
-        ]));
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![
+                part(2002, crate::bridge::ParticipantRole::Member),
+                part(2003, crate::bridge::ParticipantRole::Admin),
+            ],
+        });
 
         state.admin_open_menu(2002);
         state.admin_action(2002, AdminAction::Promote);
@@ -4424,10 +5079,10 @@ mod tests {
     fn admin_ban_and_remove_go_through_inline_confirmation() {
         let (mut state, mut req_rx) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![part(
-            2002,
-            crate::bridge::ParticipantRole::Member,
-        )]));
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![part(2002, crate::bridge::ParticipantRole::Member)],
+        });
         drain(&mut req_rx);
 
         // Ban arms the confirmation; nothing is sent yet.
@@ -4505,10 +5160,10 @@ mod tests {
     fn escape_closes_admin_menu_before_the_info_panel() {
         let (mut state, _) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![part(
-            2002,
-            crate::bridge::ParticipantRole::Member,
-        )]));
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![part(2002, crate::bridge::ParticipantRole::Member)],
+        });
         state.admin_open_menu(2002);
 
         state.escape();
@@ -4542,6 +5197,22 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn blocked_and_admin_identity_reset_on_chat_and_account_changes() {
+        let (mut state, _) = demo_state();
+        state.blocked = true;
+        state.admin_self_id = Some(42);
+        state.open_chat(7);
+        assert!(!state.blocked);
+        assert_eq!(state.admin_self_id, None);
+
+        state.blocked = true;
+        state.admin_self_id = Some(42);
+        state.reset_to_login();
+        assert!(!state.blocked);
+        assert_eq!(state.admin_self_id, None);
     }
 
     #[test]
@@ -4607,6 +5278,19 @@ mod tests {
     }
 
     #[test]
+    fn schedule_state_is_consumed_and_reset_on_chat_transitions() {
+        let (mut state, _) = demo_state();
+        state.schedule_custom_input = "2026-09-01 12:00".into();
+        state.set_schedule(Some(123));
+        state.schedule_custom_edit = true;
+        state.open_chat(7);
+        assert_eq!(state.schedule_at, None);
+        assert!(!state.schedule_popup);
+        assert!(!state.schedule_custom_edit);
+        assert!(state.schedule_custom_input.is_empty());
+    }
+
+    #[test]
     fn custom_schedule_parses_and_applies_utc_timestamp() {
         let (mut state, _) = demo_state();
         state.toggle_schedule_custom(); // opens the editor, seeds a timestamp
@@ -4632,10 +5316,33 @@ mod tests {
     }
 
     #[test]
+    fn reaction_updates_replace_the_whole_chip_list() {
+        let (mut state, _) = demo_state();
+        state.topic_all_messages = state.messages.clone();
+        state.on_message(UiMessage::MessageReactions {
+            chat_id: 42,
+            msg_id: 2,
+            reactions: vec![crate::bridge::ReactionChip {
+                emoji: "👍".into(),
+                count: 2,
+                chosen: false,
+            }],
+        });
+        state.on_message(UiMessage::MessageReactions {
+            chat_id: 42,
+            msg_id: 2,
+            reactions: vec![],
+        });
+        assert!(state.messages[1].reactions.is_empty());
+        assert!(state.topic_all_messages[1].reactions.is_empty());
+    }
+
+    #[test]
     fn reacting_echoes_the_chip_optimistically() {
         let (mut state, mut req_rx) = demo_state();
         // Open the reaction strip on the second row (own message, id 2).
-        state.react_row = Some(1);
+        state.open_context(1);
+        state.context_react();
         assert!(state.messages[1].reactions.is_empty());
         state.react("👍");
         // The chip appears immediately (no server round-trip needed).
@@ -4650,7 +5357,8 @@ mod tests {
             .try_recv()
             .is_ok_and(|r| matches!(r, Request::SendReaction { msg_id: 2, emoji, .. } if emoji == "👍")));
         // Pick the same emoji again => optimistically removed (server semantics).
-        state.react_row = Some(1);
+        state.open_context(1);
+        state.context_react();
         state.react("👍");
         assert!(state
             .messages
@@ -4712,14 +5420,15 @@ mod tests {
         let (mut state, _) = demo_state();
         state.open_info();
         state.on_message(UiMessage::ChatInfo(group_detail(42)));
-        state.on_message(UiMessage::Participants(vec![
-            crate::bridge::ParticipantRow {
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![crate::bridge::ParticipantRow {
                 id: 2001,
                 name: "Camille".into(),
                 username: None,
                 role: crate::bridge::ParticipantRole::Creator,
-            },
-        ]));
+            }],
+        });
         state.kick(2001);
         assert!(state.info_open && !state.participants.is_empty());
         assert!(!state.muted);
@@ -4739,14 +5448,15 @@ mod tests {
     fn escape_closes_kick_confirm_then_info_panel() {
         let (mut state, _) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![
-            crate::bridge::ParticipantRow {
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![crate::bridge::ParticipantRow {
                 id: 2001,
                 name: "Camille".into(),
                 username: None,
                 role: crate::bridge::ParticipantRole::Creator,
-            },
-        ]));
+            }],
+        });
         state.kick(2001);
 
         // First Escape cancels only the inline confirmation.
@@ -4958,7 +5668,8 @@ mod tests {
                 Some(Request::SendSticker {
                     id: 42,
                     doc_id: 900_000_002,
-                    access_hash: 22
+                    access_hash: 22,
+                    ..
                 })
             ),
             "expected SendSticker with the picked doc, got {reqs:?}"
@@ -4968,6 +5679,7 @@ mod tests {
         let last = state.messages.last().expect("optimistic row");
         assert_eq!(last.id, 0);
         assert_eq!(last.sticker.as_ref().map(|s| s.alt.as_str()), Some("⭐"));
+        let random_id = last.random_id;
 
         // The echo merges into the optimistic row and keeps the sticker.
         state.on_message(UiMessage::NewMessage {
@@ -4975,6 +5687,7 @@ mod tests {
             id: 777,
             text: String::new(),
             code: vec![],
+            custom_emoji: vec![],
             date: 500,
             out: true,
             photo: None,
@@ -4986,6 +5699,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id,
+            upload_token: None,
         });
         assert!(
             !state.messages.iter().any(|m| m.id == 0),
@@ -5028,6 +5743,7 @@ mod tests {
             id: 900,
             text: String::new(),
             code: vec![],
+            custom_emoji: vec![],
             date: 600,
             out: false,
             photo: None,
@@ -5039,6 +5755,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
         });
         let row = state
             .messages
@@ -5248,7 +5966,7 @@ mod tests {
         state.scroll_offset = 250.0;
         let epoch_before = state.layout_epoch;
 
-        state.on_message(UiMessage::LoggedOut);
+        state.on_message(UiMessage::LoggedOut { server_error: None });
 
         assert!(!state.authenticated);
         assert_eq!(state.login_step, LoginStep::Phone);
@@ -5279,8 +5997,21 @@ mod tests {
         assert_ne!(state.layout_epoch, epoch_before, "layout cache invalidated");
         // Kept on purpose.
         let theme_before = state.theme_mode;
-        state.on_message(UiMessage::LoggedOut);
+        state.on_message(UiMessage::LoggedOut { server_error: None });
         assert_eq!(state.theme_mode, theme_before, "theme survives logout");
+    }
+
+    #[test]
+    fn logout_preserves_server_revocation_failure_in_status() {
+        let (mut state, _) = demo_state();
+        state.authenticated = true;
+        state.on_message(UiMessage::LoggedOut {
+            server_error: Some("network unavailable".into()),
+        });
+        assert!(!state.authenticated);
+        assert!(state.login_error);
+        assert!(state.status.contains("Signed out locally"));
+        assert!(state.status.contains("network unavailable"));
     }
 
     #[test]
@@ -5439,9 +6170,10 @@ mod tests {
         assert_eq!(state.topic_messages.len(), 1);
 
         // Back to "All messages", then to the topic again: served from the
-        // cache, no second round-trip.
+        // cache, no second round-trip. The on-demand rows also joined the
+        // full history instead of disappearing outside their thread view.
         state.topic_select(None);
-        assert_eq!(state.messages.len(), 3);
+        assert_eq!(state.messages.len(), 5);
         state.topic_select(Some(40));
         assert_eq!(
             state.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
@@ -5453,6 +6185,37 @@ mod tests {
                 .all(|r| !matches!(r, Request::GetTopicMessages { .. })),
             "cached topic must not be fetched again"
         );
+    }
+
+    #[test]
+    fn topic_updates_reach_every_cached_copy() {
+        let (mut state, _) = forum_state();
+        state.topic_messages.insert(20, State::topic_view(&state.topic_all_messages, Some(20)));
+        state.on_message(UiMessage::MessageEdited {
+            chat_id: 1002,
+            id: 21,
+            text: "edited".into(),
+            code: vec![],
+            custom_emoji: vec![],
+            date: 111,
+        });
+        state.on_message(UiMessage::PhotoReady {
+            chat_id: 1002,
+            msg_id: 21,
+            path: Some("/tmp/photo.jpg".into()),
+        });
+        for rows in [&state.messages, &state.topic_all_messages, &state.topic_messages[&20]] {
+            let row = rows.iter().find(|m| m.id == 21).unwrap();
+            assert_eq!(row.text, "edited");
+            assert_eq!(row.photo_path.as_deref(), Some("/tmp/photo.jpg"));
+        }
+        state.on_message(UiMessage::MessageDeleted {
+            chat_id: 1002,
+            ids: vec![21],
+        });
+        assert!(state.messages.iter().all(|m| m.id != 21));
+        assert!(state.topic_all_messages.iter().all(|m| m.id != 21));
+        assert!(state.topic_messages[&20].iter().all(|m| m.id != 21));
     }
 
     #[test]
@@ -5494,6 +6257,20 @@ mod tests {
     }
 
     #[test]
+    fn send_ids_are_cryptographically_random_and_nonzero() {
+        let (mut state, _) = demo_state();
+        state.composer = "first".into();
+        state.submit();
+        let first = state.messages.last().unwrap().random_id.unwrap();
+        state.composer = "second".into();
+        state.submit();
+        let second = state.messages.last().unwrap().random_id.unwrap();
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert_ne!(first, second);
+    }
+
+    #[test]
     fn topic_composer_routes_plain_posts_into_the_thread() {
         let (mut state, mut req_rx) = forum_state();
         state.topic_select(Some(20));
@@ -5517,6 +6294,7 @@ mod tests {
             .iter()
             .any(|m| m.id == 0 && m.text == "hello thread"));
         assert!(state.topic_all_messages.iter().any(|m| m.id == 0));
+        let random_id = state.messages.last().unwrap().random_id;
 
         // The server echo merges the optimistic row in BOTH stores and
         // anchors it to the thread (reply header = topic root).
@@ -5525,6 +6303,7 @@ mod tests {
             id: 70,
             text: "hello thread".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 130,
             out: true,
             photo: None,
@@ -5536,6 +6315,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id,
+            upload_token: None,
         });
         assert!(state.messages.iter().all(|m| m.id != 0), "row deduped");
         assert!(state.topic_all_messages.iter().all(|m| m.id != 0));
@@ -5592,6 +6373,7 @@ mod tests {
             id: 80,
             text: "general arrival".into(),
             code: vec![],
+            custom_emoji: vec![],
             date: 140,
             out: false,
             photo: None,
@@ -5603,6 +6385,8 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
+            random_id: None,
+            upload_token: None,
         });
         // Recorded in the full history, kept out of the filtered view.
         assert!(state.topic_all_messages.iter().any(|m| m.id == 80));

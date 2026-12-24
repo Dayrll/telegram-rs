@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tg::client::Telegram;
-use tg::session::load_or_new;
+use tg::session::load_secure;
 
 const ENV_PATH: &str = ".env";
 const SESSION_PATH: &str = ".tg.session";
@@ -37,7 +37,10 @@ async fn main() -> anyhow::Result<()> {
     let env = load_env(ENV_PATH);
     let api_id: i32 = var(&env, "API_ID")?.parse()?;
 
-    let session = Arc::new(load_or_new(Path::new(SESSION_PATH)));
+    let session = Arc::new(
+        load_secure(Path::new(SESSION_PATH), "legacy")?
+            .ok_or_else(|| anyhow::anyhow!("not signed in: run the login example first"))?,
+    );
     let tg = Telegram::connect(session, api_id).await?;
     if !tg.is_authorized().await? {
         anyhow::bail!("not signed in: run the login example first");

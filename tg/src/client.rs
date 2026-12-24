@@ -2,9 +2,10 @@
 //!
 //! Authentication flows live in the sibling [`crate::auth`] module.
 
+use std::io::Read as _;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Error, Request, Result};
 use grammers_client::media::{Downloadable, Media, Photo, PhotoSize};
 use grammers_client::tl;
 use grammers_client::Client;
@@ -16,14 +17,91 @@ use crate::model::{
     GlobalHit, MediaKind, MessageInfo, ParticipantRole, ParticipantRow, ReactionInfo, SelfProfile,
     StickerDoc, StickerSetInfo,
 };
+use crate::secure_fs::{
+    correct_private_file_permissions, ensure_private_dir, read_magic_bytes, AtomicFile,
+};
 use crate::session::FileSession;
+
+const MAX_DOWNLOAD_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+
+struct DownloadFile {
+    output: AtomicFile,
+    size: u64,
+}
+
+impl DownloadFile {
+    fn new(destination: &std::path::Path) -> Result<Self> {
+        Ok(Self {
+            output: AtomicFile::new(destination)?,
+            size: 0,
+        })
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        self.size = self
+            .size
+            .checked_add(chunk.len() as u64)
+            .context("download size overflow")?;
+        if self.size > MAX_DOWNLOAD_SIZE {
+            return Err(Error::invalid_input("download exceeds Telegram's 4 GiB limit"));
+        }
+        self.output.write_all(chunk)?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<bool> {
+        if self.size == 0 {
+            return Ok(false);
+        }
+        self.output.commit()?;
+        Ok(true)
+    }
+}
+
+async fn download_to_file(
+    client: &Client,
+    downloadable: &impl Downloadable,
+    destination: &std::path::Path,
+) -> Result<bool> {
+    let mut output = DownloadFile::new(destination)?;
+    let mut download = client.iter_download(downloadable);
+    while let Some(chunk) = download.next().await.request()? {
+        output.write_chunk(&chunk)?;
+    }
+    output.finish()
+}
+
+fn cached_media_file(path: &std::path::Path) -> Result<Option<std::path::PathBuf>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() {
+        return Err(Error::invalid_input(format!(
+            "cached media path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if metadata.len() > MAX_DOWNLOAD_SIZE {
+        return Err(Error::invalid_input(
+            "cached media exceeds Telegram's 4 GiB limit",
+        ));
+    }
+    if metadata.len() == 0 {
+        std::fs::remove_file(path)?;
+        return Ok(None);
+    }
+    correct_private_file_permissions(path)?;
+    Ok(Some(path.to_path_buf()))
+}
 
 /// Wrapped Telegram client with the network runtime running in the background.
 pub struct Telegram {
     session: Arc<FileSession>,
     client: Client,
-    updates: tokio::sync::mpsc::UnboundedReceiver<UpdatesLike>,
-    runner: tokio::task::JoinHandle<()>,
+    updates: tokio::sync::mpsc::Receiver<UpdatesLike>,
+    runner: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Telegram {
@@ -40,7 +118,7 @@ impl Telegram {
             session,
             client,
             updates,
-            runner,
+            runner: std::sync::Mutex::new(Some(runner)),
         })
     }
 
@@ -54,8 +132,8 @@ impl Telegram {
 
     /// Takes the raw updates stream (consumed once, to feed
     /// `client.stream_updates`).
-    pub fn take_updates(&mut self) -> tokio::sync::mpsc::UnboundedReceiver<UpdatesLike> {
-        let empty = tokio::sync::mpsc::unbounded_channel::<UpdatesLike>().1;
+    pub fn take_updates(&mut self) -> tokio::sync::mpsc::Receiver<UpdatesLike> {
+        let empty = tokio::sync::mpsc::channel::<UpdatesLike>(1).1;
         std::mem::replace(&mut self.updates, empty)
     }
 
@@ -63,18 +141,19 @@ impl Telegram {
     pub async fn get_dialogs(&self) -> Result<Vec<ChatInfo>> {
         let mut dialogs = self.client.iter_dialogs();
         let mut out = Vec::new();
-        while let Some(dialog) = dialogs.next().await? {
+        while let Some(dialog) = dialogs.next().await.request()? {
             let id = dialog.peer_id();
             let title = dialog.peer().name().unwrap_or("Unknown").to_string();
             let unread_count = match &dialog.raw {
                 grammers_client::tl::enums::Dialog::Dialog(d) => d.unread_count,
-                grammers_client::tl::enums::Dialog::Folder(_) => 0,
+                grammers_client::tl::enums::Dialog::Folder(_)
+                | grammers_client::tl::enums::Dialog::Community(_) => 0,
             };
             let peer_ref = dialog.peer_ref();
             let last_date = dialog
                 .last_message
                 .as_ref()
-                .map(|m| m.date().timestamp() as i32);
+                .map(|m| m.date().as_second() as i32);
             let last_message = dialog.last_message.map(|m| m.text().to_string());
             out.push(ChatInfo {
                 id,
@@ -96,7 +175,7 @@ impl Telegram {
     ) -> Result<Vec<MessageInfo>> {
         let mut it = self.client.iter_messages(*peer).limit(limit);
         let mut out = Vec::new();
-        while let Some(msg) = it.next().await? {
+        while let Some(msg) = it.next().await.request()? {
             out.push(message_info(&msg));
         }
         out.reverse();
@@ -162,7 +241,6 @@ impl Telegram {
             .map(|m| message_info(&m))
             .collect();
         infos.sort_by_key(|m| m.id);
-        infos.reverse();
         Ok(infos)
     }
 
@@ -176,7 +254,7 @@ impl Telegram {
     ) -> Result<Vec<MessageInfo>> {
         let mut it = self.client.search_messages(*peer).query(query).limit(limit);
         let mut out = Vec::new();
-        while let Some(msg) = it.next().await? {
+        while let Some(msg) = it.next().await.request()? {
             out.push(message_info(&msg));
         }
         Ok(out)
@@ -187,12 +265,12 @@ impl Telegram {
     pub async fn search_global(&self, query: &str, limit: usize) -> Result<Vec<GlobalHit>> {
         let mut it = self.client.search_all_messages().query(query).limit(limit);
         let mut out = Vec::new();
-        while let Some(msg) = it.next().await? {
+        while let Some(msg) = it.next().await.request()? {
             let Some(peer) = msg.peer() else {
                 continue;
             };
             out.push(GlobalHit {
-                peer_id: peer.id().bot_api_dialog_id(),
+                peer_id: peer.id().bot_api_dialog_id().context("invalid peer ID")?,
                 msg: message_info(&msg),
             });
         }
@@ -250,9 +328,9 @@ impl Telegram {
         msg_id: i32,
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
         let cached = dir.join(format!("{msg_id}.jpg"));
-        if cached.exists() {
+        if let Some(cached) = cached_media_file(&cached)? {
             return Ok(Some(cached));
         }
         let msgs = self
@@ -266,19 +344,9 @@ impl Telegram {
         let Some(size) = media_downloadable(msg.media().as_ref()) else {
             return Ok(None);
         };
-        let mut it = self.client.iter_download(&size);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let path = dir.join(format!("{msg_id}.jpg"));
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(Some(path))
+        Ok(download_to_file(&self.client, &size, &cached)
+            .await?
+            .then_some(cached))
     }
 
     /// Marks all messages in a chat as read (server side).
@@ -313,7 +381,8 @@ impl Telegram {
                 top_msg_id: None,
                 action,
             })
-            .await?;
+            .await
+            .request()?;
         Ok(())
     }
 
@@ -464,7 +533,7 @@ impl Telegram {
         msg_id: i32,
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
         let msgs = self
             .client
             .get_messages_by_id(*peer_ref, &[msg_id])
@@ -481,36 +550,29 @@ impl Telegram {
         // avoid path traversal when building the cache path.
         let safe_name = raw_name.rsplit(['/', '\\']).next().unwrap_or("file");
         let cached = dir.join(format!("{msg_id}_{safe_name}"));
-        if cached.exists() {
-            return Ok(transcode_ogg_for_playback(&cached));
+        if cached_media_file(&cached)?.is_some() {
+            return Ok(transcode_ogg_for_playback(&cached).await);
         }
-        let mut it = self.client.iter_download(&doc);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
+        if !download_to_file(&self.client, &doc, &cached).await? {
             return Ok(None);
         }
-        let tmp = dir.join(format!("{msg_id}.tmp"));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &cached)?;
-        Ok(transcode_ogg_for_playback(&cached))
+        Ok(transcode_ogg_for_playback(&cached).await)
     }
 
-    /// Downloads a message's sticker into `dir` (`{msg_id}.webp`), returning
-    /// the saved path, or `None` if the message carries no sticker. Cached on
-    /// disk by message id like photos/documents.
+    /// Downloads a message's sticker into `dir`, preserving its WebP, TGS or
+    /// WebM format. Cached on disk by message id like photos/documents.
     pub async fn download_sticker(
         &self,
         peer_ref: &grammers_session::types::PeerRef,
         msg_id: i32,
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
-        std::fs::create_dir_all(dir)?;
-        let cached = dir.join(format!("{msg_id}.webp"));
-        if cached.exists() {
-            return Ok(Some(cached));
+        ensure_private_dir(dir)?;
+        for extension in ["webp", "tgs", "webm"] {
+            let cached = dir.join(format!("{msg_id}.{extension}"));
+            if let Some(cached) = cached_media_file(&cached)? {
+                return Ok(Some(cached));
+            }
         }
         let msgs = self
             .client
@@ -520,29 +582,33 @@ impl Telegram {
         let Some(Some(msg)) = msgs.into_iter().next() else {
             return Ok(None);
         };
-        let Some(Media::Document(doc)) = msg.media().clone() else {
-            return Ok(None);
+        let media = msg.media();
+        let doc = match media.as_ref() {
+            Some(Media::Sticker(sticker)) => &sticker.document,
+            Some(Media::Document(doc)) => doc,
+            _ => return Ok(None),
         };
         // Only cache actual stickers here (keeps the sticker cache clean when
         // a caller races with a re-classified document).
         if !matches!(
-            media_kind_of_document(&doc),
+            media_kind_of_document(doc),
             Some(MediaKind::Sticker { .. })
         ) {
             return Ok(None);
         }
-        let mut it = self.client.iter_download(&doc);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let tmp = dir.join(format!("{msg_id}.tmp"));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &cached)?;
-        Ok(Some(cached))
+        let mime_type = match doc.raw.document.as_ref() {
+            Some(tl::enums::Document::Document(raw)) => raw.mime_type.as_str(),
+            _ => "",
+        };
+        let extension = match mime_type {
+            "application/x-tgsticker" | "application/x-tgstickers" => "tgs",
+            "video/webm" => "webm",
+            _ => "webp",
+        };
+        let cached = dir.join(format!("{msg_id}.{extension}"));
+        Ok(download_to_file(&self.client, doc, &cached)
+            .await?
+            .then_some(cached))
     }
 
     /// Sends an existing sticker (by its document id + access hash) to a chat,
@@ -593,15 +659,15 @@ impl Telegram {
         file_reference: Vec<u8>,
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
         // Cache probe first (both extensions we may have written).
         let cached_webp = dir.join(format!("{doc_id}.webp"));
         let cached_jpg = dir.join(format!("{doc_id}.jpg"));
-        if cached_webp.exists() {
-            return Ok(Some(cached_webp));
+        if let Some(cached) = cached_media_file(&cached_webp)? {
+            return Ok(Some(cached));
         }
-        if cached_jpg.exists() {
-            return Ok(Some(cached_jpg));
+        if let Some(cached) = cached_media_file(&cached_jpg)? {
+            return Ok(Some(cached));
         }
         let location_for = |thumb: &str| {
             tl::enums::InputFileLocation::InputDocumentFileLocation(
@@ -614,11 +680,15 @@ impl Telegram {
             )
         };
         for size in ["s", ""] {
-            let mut it = self.client.iter_download(&RawPhoto(location_for(size)));
-            let mut bytes = Vec::new();
-            while let Some(chunk) = it.next().await? {
-                bytes.extend_from_slice(&chunk);
+            let staging = AtomicFile::new(&dir.join(format!("{doc_id}.download")))?;
+            if !download_to_file(&self.client, &RawPhoto(location_for(size)), staging.path())
+                .await?
+            {
+                continue;
             }
+            let mut bytes = Vec::with_capacity(12);
+            std::fs::File::open(staging.path())
+                .and_then(|file| file.take(12).read_to_end(&mut bytes))?;
             if !Self::decodable_image(&bytes) {
                 continue;
             }
@@ -628,9 +698,7 @@ impl Telegram {
                 "webp"
             };
             let cached = dir.join(format!("{doc_id}.{ext}"));
-            let tmp = dir.join(format!("{doc_id}.tmp"));
-            std::fs::write(&tmp, &bytes)?;
-            std::fs::rename(&tmp, &cached)?;
+            staging.commit_to(&cached)?;
             return Ok(Some(cached));
         }
         Ok(None)
@@ -735,7 +803,7 @@ impl Telegram {
         self.client
             .upload_stream(&mut reader, size as usize, name)
             .await
-            .map_err(|e| anyhow::anyhow!("upload failed: {e}"))
+            .map_err(|error| Error::request_with(format!("upload failed: {error}"), error))
     }
 
     /// Creates a basic group chat titled `title`, inviting `users`.
@@ -756,12 +824,12 @@ impl Telegram {
         let input_users: Vec<tl::enums::InputUser> = users
             .iter()
             .map(|p| {
-                tl::enums::InputUser::User(tl::types::InputUser {
-                    user_id: p.id.bare_id(),
+                Ok(tl::enums::InputUser::User(tl::types::InputUser {
+                    user_id: p.id.bare_id().context("invalid user ID")?,
                     access_hash: p.auth.hash(),
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let res = self
             .client
             .invoke(&tl::functions::messages::CreateChat {
@@ -776,7 +844,7 @@ impl Telegram {
         let updates = match res {
             tl::enums::messages::InvitedUsers::Users(i) => i.updates,
         };
-        created_chat_id(updates).context("created chat not found in response")
+        created_chat_id(updates).ok_or_else(|| Error::telegram("created chat not found in response"))
     }
 
     /// Creates a channel (`megagroup=false`) or a supergroup
@@ -797,7 +865,7 @@ impl Telegram {
             })
             .await
             .context("creating channel")?;
-        created_chat_id(res).context("created channel not found in response")
+        created_chat_id(res).ok_or_else(|| Error::telegram("created channel not found in response"))
     }
 
     /// Leaves a chat: channels/supergroups via `channels.leaveChannel`,
@@ -826,7 +894,7 @@ impl Telegram {
                 self.client
                     .invoke(&tl::functions::channels::EditTitle {
                         channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
-                            channel_id: peer.id.bare_id(),
+                            channel_id: peer.id.bare_id().context("invalid channel ID")?,
                             access_hash: peer.auth.hash(),
                         }),
                         title: title.to_string(),
@@ -837,21 +905,24 @@ impl Telegram {
             grammers_session::types::PeerKind::Chat => {
                 self.client
                     .invoke(&tl::functions::messages::EditChatTitle {
-                        chat_id: peer.id.bare_id(),
+                        chat_id: peer.id.bare_id().context("invalid chat ID")?,
                         title: title.to_string(),
                     })
                     .await
                     .context("renaming chat")?;
             }
-            _ => anyhow::bail!("only groups and channels can be renamed"),
+            _ => return Err(Error::invalid_input("only groups and channels can be renamed")),
         }
         Ok(())
     }
 
-    /// Stops the network runtime.
-    pub async fn shutdown(self) {
-        drop(self.client);
-        let _ = self.runner.await;
+    /// Stops the network runtime immediately and waits for its task to exit.
+    pub async fn shutdown(&self) {
+        let runner = self.runner.lock().unwrap().take();
+        if let Some(runner) = runner {
+            runner.abort();
+            let _ = runner.await;
+        }
     }
 
     /// Downloads a user's profile photo (small "a" size, ~160 px) into `dir`,
@@ -861,9 +932,10 @@ impl Telegram {
         peer_ref: &grammers_session::types::PeerRef,
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
-        std::fs::create_dir_all(dir)?;
-        let cached = dir.join(format!("{}.jpg", peer_ref.id.bot_api_dialog_id()));
-        if cached.exists() {
+        ensure_private_dir(dir)?;
+        let peer_id = peer_ref.id.bot_api_dialog_id().context("invalid peer ID")?;
+        let cached = dir.join(format!("{peer_id}.jpg"));
+        if let Some(cached) = cached_media_file(&cached)? {
             return Ok(Some(cached));
         }
         if peer_ref.id.kind() != grammers_session::types::PeerKind::User {
@@ -874,7 +946,7 @@ impl Telegram {
         }
 
         let input_user = tl::enums::InputUser::User(tl::types::InputUser {
-            user_id: peer_ref.id.bare_id(),
+            user_id: peer_ref.id.bare_id().context("invalid user ID")?,
             access_hash: peer_ref.auth.hash(),
         });
         let res = self
@@ -918,18 +990,9 @@ impl Telegram {
                 thumb_size: size.r#type.clone(),
             },
         );
-        let mut it = self.client.iter_download(&RawPhoto(location));
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let tmp = cached.with_extension("tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &cached)?;
-        Ok(Some(cached))
+        Ok(download_to_file(&self.client, &RawPhoto(location), &cached)
+            .await?
+            .then_some(cached))
     }
 
     /// Fetches detailed info about a chat for the info side panel.
@@ -943,11 +1006,11 @@ impl Telegram {
         peer_ref: &grammers_session::types::PeerRef,
     ) -> Result<ChatDetail> {
         use grammers_session::types::PeerKind;
-        let id = peer_ref.id.bot_api_dialog_id();
+        let id = peer_ref.id.bot_api_dialog_id().context("invalid peer ID")?;
         match peer_ref.id.kind() {
-            PeerKind::User | PeerKind::UserSelf => {
+            PeerKind::User => {
                 let input_user = tl::enums::InputUser::User(tl::types::InputUser {
-                    user_id: peer_ref.id.bare_id(),
+                    user_id: peer_ref.id.bare_id().context("invalid user ID")?,
                     access_hash: peer_ref.auth.hash(),
                 });
                 let mut users = self
@@ -1021,7 +1084,7 @@ impl Telegram {
             }
             PeerKind::Channel => {
                 let input_channel = tl::enums::InputChannel::Channel(tl::types::InputChannel {
-                    channel_id: peer_ref.id.bare_id(),
+                    channel_id: peer_ref.id.bare_id().context("invalid channel ID")?,
                     access_hash: peer_ref.auth.hash(),
                 });
                 // Title + username come off the channel entity; about/count
@@ -1060,7 +1123,9 @@ impl Telegram {
                             Some(cf.about),
                             cf.participants_count.map(|c| c.max(0) as u32),
                         ),
-                        tl::enums::ChatFull::Full(_) => (None, None),
+                        tl::enums::ChatFull::Full(_) | tl::enums::ChatFull::CommunityFull(_) => {
+                            (None, None)
+                        }
                     },
                 };
                 Ok(ChatDetail {
@@ -1075,7 +1140,7 @@ impl Telegram {
                 })
             }
             PeerKind::Chat => {
-                let chat_id = peer_ref.id.bare_id();
+                let chat_id = peer_ref.id.bare_id().context("invalid chat ID")?;
                 let full = self
                     .client
                     .invoke(&tl::functions::messages::GetFullChat { chat_id })
@@ -1084,7 +1149,7 @@ impl Telegram {
                 // Single-constructor type: the payload is always `Full`.
                 let tl::enums::messages::ChatFull::Full(f) = full;
                 let tl::enums::ChatFull::Full(chat) = f.full_chat else {
-                    anyhow::bail!("unexpected chat payload for a basic group");
+                    return Err(Error::telegram("unexpected chat payload for a basic group"));
                 };
                 let members_count = match &chat.participants {
                     tl::enums::ChatParticipants::Participants(p) => {
@@ -1149,13 +1214,13 @@ impl Telegram {
             let name = {
                 let n = p.user.full_name();
                 if n.is_empty() {
-                    format!("User {}", p.user.id().bot_api_dialog_id())
+                    format!("User {}", p.user.id().bot_api_dialog_id().context("invalid user ID")?)
                 } else {
                     n
                 }
             };
             out.push(ParticipantRow {
-                id: p.user.id().bot_api_dialog_id(),
+                id: p.user.id().bot_api_dialog_id().context("invalid user ID")?,
                 name,
                 username: p.user.username().map(str::to_string),
                 role,
@@ -1173,7 +1238,7 @@ impl Telegram {
     ) -> Result<()> {
         use grammers_session::types::{PeerAuth, PeerId, PeerRef};
         let user = PeerRef {
-            id: PeerId::user(user_id),
+            id: PeerId::user(user_id).context("invalid user ID")?,
             auth: PeerAuth::default(),
         };
         let _ = self.client.resolve_peer(user).await;
@@ -1347,7 +1412,9 @@ impl Telegram {
             .await
             .context("revoking session")?;
         if !ok {
-            anyhow::bail!("session {hash} could not be revoked");
+            return Err(Error::telegram(format!(
+                "session {hash} could not be revoked"
+            )));
         }
         Ok(())
     }
@@ -1368,13 +1435,13 @@ impl Telegram {
             grammers_session::types::PeerKind::Chat => self
                 .client
                 .invoke(&tl::functions::messages::GetChats {
-                    id: vec![peer_ref.id.bare_id()],
+                    id: vec![peer_ref.id.bare_id().context("invalid chat ID")?],
                 })
                 .await
                 .context("fetching chat")?,
             grammers_session::types::PeerKind::Channel => {
                 let input_channel = tl::enums::InputChannel::Channel(tl::types::InputChannel {
-                    channel_id: peer_ref.id.bare_id(),
+                    channel_id: peer_ref.id.bare_id().context("invalid channel ID")?,
                     access_hash: peer_ref.auth.hash(),
                 });
                 self.client
@@ -1390,12 +1457,12 @@ impl Telegram {
         let input_peer = match kind {
             grammers_session::types::PeerKind::Chat => {
                 tl::enums::InputPeer::Chat(tl::types::InputPeerChat {
-                    chat_id: peer_ref.id.bare_id(),
+                    chat_id: peer_ref.id.bare_id().context("invalid chat ID")?,
                 })
             }
             grammers_session::types::PeerKind::Channel => {
                 tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
-                    channel_id: peer_ref.id.bare_id(),
+                    channel_id: peer_ref.id.bare_id().context("invalid channel ID")?,
                     access_hash: peer_ref.auth.hash(),
                 })
             }
@@ -1424,36 +1491,43 @@ impl Telegram {
                 photo_id,
             },
         );
-        let mut it = self.client.iter_download(&RawPhoto(location));
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
-            return Ok(false);
-        }
-        let tmp = cached.with_extension("tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, cached)?;
-        Ok(true)
+        download_to_file(&self.client, &RawPhoto(location), cached).await
     }
 }
 
-/// Extracts the bot-api id of the chat a creation call created: the server
-/// answers with `Updates` whose `chats` vector holds exactly the new
-/// group/channel.
+/// Extracts the created chat from its own creation service update rather than
+/// assuming an arbitrary entry in the response's chat list is the new one.
 fn created_chat_id(updates: tl::enums::Updates) -> Option<i64> {
-    let tl::enums::Updates::Updates(u) = updates else {
-        return None;
+    let updates = match updates {
+        tl::enums::Updates::Updates(u) => u.updates,
+        tl::enums::Updates::Combined(u) => u.updates,
+        _ => return None,
     };
-    u.chats.into_iter().find_map(|chat| match chat {
-        tl::enums::Chat::Chat(c) => {
-            Some(grammers_session::types::PeerId::chat(c.id).bot_api_dialog_id())
+    updates.into_iter().find_map(|update| {
+        let message = match update {
+            tl::enums::Update::NewMessage(update) => update.message,
+            tl::enums::Update::NewChannelMessage(update) => update.message,
+            _ => return None,
+        };
+        let tl::enums::Message::Service(service) = message else {
+            return None;
+        };
+        if !matches!(
+            service.action,
+            tl::enums::MessageAction::ChatCreate(_)
+                | tl::enums::MessageAction::ChannelCreate(_)
+        ) {
+            return None;
         }
-        tl::enums::Chat::Channel(c) => {
-            Some(grammers_session::types::PeerId::channel(c.id).bot_api_dialog_id())
+        match service.peer_id {
+            tl::enums::Peer::Chat(peer) => {
+                grammers_session::types::PeerId::chat(peer.chat_id)?.bot_api_dialog_id()
+            }
+            tl::enums::Peer::Channel(peer) => {
+                grammers_session::types::PeerId::channel(peer.channel_id)?.bot_api_dialog_id()
+            }
+            _ => None,
         }
-        _ => None,
     })
 }
 
@@ -1561,14 +1635,18 @@ fn message_info(msg: &grammers_client::message::Message) -> MessageInfo {
     // side of the conversation so the name is redundant.
     let is_private = matches!(
         msg.peer_id().kind(),
-        grammers_session::types::PeerKind::User | grammers_session::types::PeerKind::UserSelf
+        grammers_session::types::PeerKind::User
     );
     let sender = msg.sender();
     MessageInfo {
         id: msg.id(),
         text: msg.text().to_string(),
         code: code_entities_of(msg),
-        date: msg.date().timestamp() as i32,
+        custom_emoji: msg
+            .fmt_entities()
+            .map(|entities| crate::custom_emoji::extract_custom_emoji(msg.text(), entities))
+            .unwrap_or_default(),
+        date: msg.date().as_second() as i32,
         out: msg.outgoing(),
         media: media_kind(msg.media().as_ref()),
         reactions: reactions_of(msg),
@@ -1583,7 +1661,7 @@ fn message_info(msg: &grammers_client::message::Message) -> MessageInfo {
         sender_id: if is_private {
             None
         } else {
-            msg.sender_id().map(|id| id.bot_api_dialog_id())
+            msg.sender_id().and_then(|id| id.bot_api_dialog_id())
         },
         pinned: msg.pinned(),
     }
@@ -1600,6 +1678,7 @@ pub fn media_kind(media: Option<&Media>) -> Option<MediaKind> {
             })
         }
         Media::Document(doc) => media_kind_of_document(doc),
+        Media::Sticker(sticker) => media_kind_of_document(&sticker.document),
         _ => None,
     }
 }
@@ -1615,17 +1694,23 @@ pub fn media_kind_of_document(doc: &grammers_client::media::Document) -> Option<
         _ => return Some(MediaKind::Document { name, size }),
     };
     use grammers_client::tl::enums::DocumentAttribute as Attr;
+    // Attribute order is not semantic: classify stickers and GIFs ahead of
+    // their companion video/animated attributes regardless of wire order.
+    if let Some(s) = attributes.iter().find_map(|attr| match attr {
+        Attr::Sticker(s) => Some(s),
+        _ => None,
+    }) {
+        return Some(MediaKind::Sticker {
+            name,
+            size,
+            alt: s.alt.clone(),
+        });
+    }
+    if attributes.iter().any(|attr| matches!(attr, Attr::Animated)) {
+        return Some(MediaKind::Gif { name, size });
+    }
     for attr in &attributes {
         match attr {
-            // Sticker check MUST come first: animated stickers carry both a
-            // sticker and an Animated attribute, and they stay stickers.
-            Attr::Sticker(s) => {
-                return Some(MediaKind::Sticker {
-                    name,
-                    size,
-                    alt: s.alt.clone(),
-                })
-            }
             Attr::Video(v) => {
                 return Some(MediaKind::Video {
                     name,
@@ -1633,7 +1718,6 @@ pub fn media_kind_of_document(doc: &grammers_client::media::Document) -> Option<
                     duration: v.duration,
                 })
             }
-            Attr::Animated => return Some(MediaKind::Gif { name, size }),
             Attr::Audio(a) => {
                 return Some(MediaKind::Audio {
                     name,
@@ -1655,38 +1739,77 @@ pub fn media_kind_of_document(doc: &grammers_client::media::Document) -> Option<
 /// symphonia ship an Opus decoder, while ffmpeg handles them everywhere.
 /// Returns the WAV path on success, the original path otherwise (a missing
 /// system ffmpeg degrades to a logged playback failure, never an error).
-fn transcode_ogg_for_playback(cached: &std::path::Path) -> Option<std::path::PathBuf> {
-    let is_ogg = std::fs::read(cached)
+async fn transcode_ogg_for_playback(cached: &std::path::Path) -> Option<std::path::PathBuf> {
+    let cached = cached.to_path_buf();
+    let fallback = cached.clone();
+    tokio::task::spawn_blocking(move || transcode_ogg_for_playback_blocking(&cached))
+        .await
+        .unwrap_or(Some(fallback))
+}
+
+fn transcode_ogg_for_playback_blocking(cached: &std::path::Path) -> Option<std::path::PathBuf> {
+    let is_ogg = read_magic_bytes(cached)
         .ok()
-        .is_some_and(|b| b.starts_with(b"OggS"));
+        .is_some_and(|bytes| bytes == b"OggS");
     if !is_ogg {
         return Some(cached.to_path_buf());
     }
     let wav = cached.with_extension("wav");
-    if wav.exists() {
+    let source_modified = std::fs::metadata(cached).and_then(|m| m.modified()).ok();
+    let derivative_is_current = std::fs::metadata(&wav)
+        .and_then(|m| m.modified())
+        .ok()
+        .zip(source_modified)
+        .is_some_and(|(derivative, source)| derivative >= source);
+    if derivative_is_current {
         return Some(wav);
     }
+    let staging = match AtomicFile::new(&wav) {
+        Ok(staging) => staging,
+        Err(error) => {
+            eprintln!("voice transcode staging failed for {}: {error}", cached.display());
+            return Some(cached.to_path_buf());
+        }
+    };
     let out = std::process::Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(cached)
-        .arg(&wav)
+        .args(["-f", "wav"])
+        .arg(staging.path())
         .output();
-    match out {
-        Ok(o) if o.status.success() => Some(wav),
-        other => {
-            // Keep serving the ORIGINAL ogg path: playback falls back to the
-            // system player (which decodes Opus natively) instead of losing
-            // the download entirely.
-            eprintln!(
-                "voice transcode failed for {}: {:?}",
-                cached.display(),
-                other
-                    .map(|o| o.stderr)
-                    .map(|e| String::from_utf8_lossy(&e).into_owned())
-            );
-            Some(cached.to_path_buf())
+    let valid = match &out {
+        Ok(output) if output.status.success() => {
+            let size_valid = std::fs::metadata(staging.path())
+                .ok()
+                .is_some_and(|metadata| (12..=MAX_DOWNLOAD_SIZE).contains(&metadata.len()));
+            let mut header = [0; 12];
+            size_valid
+                && std::fs::File::open(staging.path())
+                    .and_then(|mut file| file.read_exact(&mut header))
+                    .is_ok()
+                && header.starts_with(b"RIFF")
+                && &header[8..] == b"WAVE"
         }
+        _ => false,
+    };
+    if valid {
+        return match staging.commit() {
+            Ok(()) => Some(wav),
+            Err(error) => {
+                eprintln!("voice transcode commit failed for {}: {error}", cached.display());
+                Some(cached.to_path_buf())
+            }
+        };
     }
+    // Keep serving the ORIGINAL ogg path: playback falls back to the system
+    // player (which decodes Opus natively) instead of losing the download.
+    eprintln!(
+        "voice transcode failed for {}: {:?}",
+        cached.display(),
+        out.map(|output| output.stderr)
+            .map(|error| String::from_utf8_lossy(&error).into_owned())
+    );
+    Some(cached.to_path_buf())
 }
 
 pub fn is_image(path: &std::path::Path) -> bool {
@@ -1814,7 +1937,7 @@ fn forward_info(header: &tl::enums::MessageFwdHeader) -> Option<ForwardInfo> {
     let chat_id = h
         .from_id
         .as_ref()
-        .map(|peer| grammers_session::types::PeerId::from(peer.clone()).bot_api_dialog_id());
+        .and_then(|peer| grammers_session::types::PeerId::from(peer.clone()).bot_api_dialog_id());
     let name = h.from_name.clone();
     if chat_id.is_none() && name.is_none() {
         return None;
@@ -1905,4 +2028,36 @@ fn pick_photo_size(photo: &Photo) -> Option<(u32, u32, PhotoSize)> {
         .or_else(|| downloadables.last())
         .cloned()?;
     Some(chosen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloads_reject_overflow_and_clean_partials() {
+        let dir = std::env::temp_dir().join(format!("tg-download-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("media");
+        let mut download = DownloadFile::new(&path).unwrap();
+        download.size = MAX_DOWNLOAD_SIZE;
+        assert!(download.write_chunk(&[1]).is_err());
+        drop(download);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn empty_downloads_do_not_create_cache_files() {
+        let dir = std::env::temp_dir().join(format!("tg-download-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("media");
+        assert!(!DownloadFile::new(&path).unwrap().finish().unwrap());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+    }
 }

@@ -1,6 +1,7 @@
 //! Data model for the UI: chat, message, media, etc.
 
 use grammers_session::types::{PeerId, PeerRef};
+use crate::custom_emoji::CustomEmojiEntity;
 
 /// Summary of a chat shown in the list.
 #[derive(Debug, Clone)]
@@ -122,7 +123,7 @@ pub fn uv16_span_to_bytes(
         (units == target).then_some(text.len())
     }
     let start = uv16_to_byte(text, uv16_offset)?;
-    let end = uv16_to_byte(text, uv16_offset + uv16_len)?;
+    let end = uv16_to_byte(text, uv16_offset.checked_add(uv16_len)?)?;
     (start <= end).then_some((start, end))
 }
 
@@ -133,6 +134,8 @@ pub struct MessageInfo {
     pub text: String,
     /// `code`/`pre` formatting spans (byte offsets into `text`), if any.
     pub code: Vec<CodeEntity>,
+    /// Premium custom emoji documents and their UTF-8 spans in `text`.
+    pub custom_emoji: Vec<CustomEmojiEntity>,
     /// Unix timestamp of the message.
     pub date: i32,
     /// True if the message was sent by us.
@@ -256,4 +259,14 @@ pub struct AuthSession {
     pub current: bool,
     /// Server-side id used by `account.resetAuthorization`.
     pub hash: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uv16_span_to_bytes;
+
+    #[test]
+    fn utf16_span_overflow_is_out_of_bounds() {
+        assert_eq!(uv16_span_to_bytes("hello", 1, usize::MAX), None);
+    }
 }

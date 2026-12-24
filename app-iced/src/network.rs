@@ -4,12 +4,14 @@
 //! reused.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Semaphore;
 
-use grammers_client::client::{LoginToken, PasswordToken, SignInError, UpdatesConfiguration};
+use grammers_client::client::{LoginToken, PasswordToken, SignInError};
+use grammers_client::sender::UpdatesConfiguration;
 use grammers_client::tl;
 use grammers_client::update::Update;
 use grammers_session::types::PeerRef;
@@ -17,18 +19,18 @@ use grammers_session::updates::UpdatesLike;
 use grammers_session::Session;
 use tg::auth::{export_login_token, import_login_token, import_login_token_in_dc};
 use tg::client::{code_entities_of, Telegram};
-use tg::session::{load_or_new, FileSession};
+use tg::session::{load_secure_migrated, save_secure, FileSession};
 use tokio::sync::mpsc;
 
+use crate::accounts::{AccountId, AccountPaths};
 use crate::bridge::{
-    ChatDetail, ChatKind, ChatRow, CodeSpan, DocKind, DocMeta, MsgRow, MyProfile, ParticipantRole,
-    ParticipantRow, Request, SearchHit, SessionInfo, StickerMeta, StickerSetBridge, TopicRow,
-    UiMessage,
+    AccountEvent, ChatDetail, ChatKind, ChatRow, CodeSpan, DocKind, DocMeta, MsgRow, MyProfile,
+    ParticipantRole, ParticipantRow, Request, SearchHit, SessionInfo, StickerMeta,
+    StickerSetBridge, TopicRow, UiMessage,
 };
 use crate::qr_png::{login_payload, qr_png_bytes};
 
 const ENV_FILE: &str = ".env";
-const SESSION_FILE: &str = ".tg.session";
 const MESSAGE_LIMIT: usize = 200;
 /// Cap on search results returned per query.
 const SEARCH_LIMIT: usize = 30;
@@ -56,9 +58,94 @@ const QR_REFRESH_AFTER_ERRORS: u32 = 3;
 /// a normal session where the QR just idles while waiting to be scanned.
 const QR_LOG_UNCHANGED_EVERY: u32 = 20;
 
-/// Receiver end of the UI feed, taken once by the Iced subscription.
-static UI_RX: std::sync::Mutex<Option<mpsc::UnboundedReceiver<UiMessage>>> =
-    std::sync::Mutex::new(None);
+/// One independent runtime and event feed per account.
+#[derive(Debug)]
+pub struct NetworkHandle {
+    pub account: AccountId,
+    pub req_tx: UnboundedSender<Request>,
+}
+
+type EventReceiver = Arc<Mutex<Option<mpsc::UnboundedReceiver<AccountEvent>>>>;
+
+static EVENT_RECEIVERS: std::sync::LazyLock<Mutex<HashMap<AccountId, EventReceiver>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone)]
+struct AccountUiSender {
+    account: AccountId,
+    tx: mpsc::UnboundedSender<AccountEvent>,
+}
+
+impl AccountUiSender {
+    fn send(
+        &self,
+        message: UiMessage,
+    ) -> Result<(), mpsc::error::SendError<AccountEvent>> {
+        self.tx.send(AccountEvent {
+            account: self.account,
+            message,
+        })
+    }
+
+    fn error(&self, error: impl Into<String>) -> Result<(), mpsc::error::SendError<AccountEvent>> {
+        self.error_scoped(error, None, None)
+    }
+
+    fn error_scoped(
+        &self,
+        error: impl Into<String>,
+        chat_id: Option<i64>,
+        request_id: Option<u64>,
+    ) -> Result<(), mpsc::error::SendError<AccountEvent>> {
+        self.send(UiMessage::Error {
+            error: error.into(),
+            chat_id,
+            request_id,
+        })
+    }
+}
+
+/// Account labels and UI visibility shared with all runtimes. Inactive
+/// accounts always notify; the active account notifies only for other chats.
+#[derive(Debug, Default)]
+pub struct NotificationView {
+    active: std::sync::atomic::AtomicU64,
+    open_chat: std::sync::atomic::AtomicI64,
+    labels: Mutex<HashMap<AccountId, String>>,
+}
+
+impl NotificationView {
+    pub fn set_active(&self, account: Option<AccountId>) {
+        self.active.store(
+            account.map_or(0, AccountId::get),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    pub fn set_open_chat(&self, chat: Option<i64>) {
+        self.open_chat.store(chat.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn set_label(&self, account: AccountId, label: impl Into<String>) {
+        self.labels.lock().unwrap().insert(account, label.into());
+    }
+
+    fn label(&self, account: AccountId) -> String {
+        self.labels
+            .lock()
+            .unwrap()
+            .get(&account)
+            .filter(|label| !label.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("Account {account}"))
+    }
+
+    fn visible(&self, account: AccountId, chat: i64) -> bool {
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
+            == account.get()
+            && self.open_chat.load(std::sync::atomic::Ordering::SeqCst) == chat
+    }
+}
 
 /// Per-user data directory under the XDG base (`…/telegram-rs`). A one-shot
 /// migration moves a legacy `…/tg` directory aside on first run so existing
@@ -71,6 +158,7 @@ pub fn data_dir() -> PathBuf {
     if std::fs::metadata(ENV_FILE).is_ok() {
         return PathBuf::from(".");
     }
+    #[cfg(not(target_os = "windows"))]
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let base: Option<PathBuf> = {
         #[cfg(target_os = "linux")]
@@ -117,14 +205,6 @@ pub fn env_path() -> PathBuf {
     data_dir().join(ENV_FILE)
 }
 
-pub fn session_path() -> PathBuf {
-    data_dir().join(SESSION_FILE)
-}
-
-pub fn cache_dir() -> PathBuf {
-    data_dir().join("data")
-}
-
 /// Shared notifications on/off flag (same pattern as [`crate::tray::TrayActions`]):
 /// the settings panel flips it, the network runtime consults it before raising
 /// a desktop notification.
@@ -155,34 +235,34 @@ pub fn dir_size_bytes(dir: &Path) -> u64 {
 }
 
 /// Size of the media cache (the `data` subdir of the app data dir).
-pub fn cache_bytes_on_disk() -> u64 {
-    dir_size_bytes(&cache_dir())
+pub fn cache_bytes_on_disk(cache: &Path) -> u64 {
+    dir_size_bytes(cache)
 }
 
 /// Wipes every subdirectory of the cache dir. The session file and the
 /// `last-chat` marker live one level up (data dir root) and are never
 /// touched; only the known media subfolders are removed.
-fn clear_cache_dirs() {
-    for name in ["avatars", "media", "stickers", "thumbs", "demo"] {
-        let _ = std::fs::remove_dir_all(cache_dir().join(name));
+fn clear_cache_dirs(cache: &Path) {
+    for name in ["avatars", "media", "stickers", "thumbs", "demo", "paste"] {
+        let _ = std::fs::remove_dir_all(cache.join(name));
     }
 }
 
 /// Deletes the on-disk MTProto session (used on logout). A missing file
-/// already counts as signed out; other I/O failures are reported but never
-/// block the UI reset.
-fn purge_session_file() {
-    let path = session_path();
-    if let Err(e) = std::fs::remove_file(&path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("could not remove {}: {e}", path.display());
-        }
+/// already counts as signed out; any other failure must keep the UI signed in
+/// rather than claiming that local credentials were purged.
+fn purge_session_file(paths: &AccountPaths) -> std::io::Result<()> {
+    let path = paths.session();
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
 /// Maps chat ids to already-cached avatar files (no download needed).
-fn avatar_files() -> Vec<(i64, String)> {
-    let dir = cache_dir().join("avatars");
+fn avatar_files(cache: &Path) -> Vec<(i64, String)> {
+    let dir = cache.join("avatars");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -245,18 +325,25 @@ pub fn api_hash(env: &HashMap<String, String>) -> Option<String> {
 /// ~400-message history so scroll performance can be exercised (the 5-message
 /// demo chat never reproduces the lag of a real history). `false` connects to
 /// the real account.
-pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> UnboundedSender<Request> {
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiMessage>();
+pub fn spawn_network(
+    account: AccountId,
+    paths: AccountPaths,
+    demo: bool,
+    big: bool,
+    notify: Arc<NotifyPref>,
+    notification_view: Arc<NotificationView>,
+) -> NetworkHandle {
+    let (event_tx, event_rx) = mpsc::unbounded_channel::<AccountEvent>();
+    let ui_tx = AccountUiSender {
+        account,
+        tx: event_tx,
+    };
     let (req_tx, mut req_rx) = mpsc::unbounded_channel::<Request>();
-    let net_tx = req_tx.clone();
-    {
-        let mut guard = UI_RX.lock().expect("UI_RX lock");
-        *guard = Some(ui_rx);
-    }
+    let account_key = account.to_string();
 
     std::thread::Builder::new()
         .stack_size(1 << 20)
-        .name("network".into())
+        .name(format!("network-{account}"))
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -264,26 +351,38 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                 .expect("tokio runtime");
             rt.block_on(async move {
                 if demo {
-                    serve_demo(&ui_tx, &mut req_rx, big).await;
-                    std::future::pending::<()>().await;
+                    serve_demo(&ui_tx, &mut req_rx, big, &paths).await;
+                    return;
                 }
-                let session_path = session_path();
-                let session = Arc::new(load_or_new(&session_path));
+                let session_path = paths.session();
+                let session = Arc::new(match load_secure_migrated(&session_path, &account_key) {
+                    Ok(Some(session)) => session,
+                    Ok(None) => FileSession::new(),
+                    Err(error) => {
+                        let _ = ui_tx.error(format!(
+                            "Could not load the encrypted session: {error}"
+                        ));
+                        return;
+                    }
+                });
                 let env = load_env(&env_path());
-                let api_id = api_id(&env).expect("API_ID");
+                let api_id = match api_id(&env) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        let _ = ui_tx.error(error.to_string());
+                        return;
+                    }
+                };
                 let api_hash = api_hash(&env);
                 let mut tg = match Telegram::connect(session.clone(), api_id).await {
                     Ok(tg) => tg,
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Could not connect: {e}")));
-                        std::future::pending::<()>().await;
+                        let _ = ui_tx.error(format!("Could not connect: {e}"));
                         return;
                     }
                 };
 
                 if !tg.is_authorized().await.unwrap_or(false) {
-                    // Generation counter: every Start/Cancel invalidates any
-                    // still-running QR poller of a previous generation.
                     let qr_cancel = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     serve_login(
                         &tg,
@@ -292,73 +391,80 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                         api_hash.as_deref(),
                         &ui_tx,
                         &mut req_rx,
+                        &paths.data(),
                         qr_cancel,
                     )
                     .await;
-                    let _ = tg::session::save(&session, &session_path);
+                    if let Err(error) = save_secure(&session, &session_path, &account_key) {
+                        let _ = ui_tx.error(format!(
+                            "Could not save the encrypted session: {error}"
+                        ));
+                        tg.shutdown().await;
+                        return;
+                    }
                 }
 
-                // Login is done (or a valid session was loaded): flip the UI
-                // off the frozen QR page onto a "Loading chats…" state while
-                // get_me + get_dialogs run, so the post-scan wait is visible.
                 let _ = ui_tx.send(UiMessage::Connecting);
-                let _ = tg.client().get_me().await;
+                if let Ok(profile) = tg.get_me().await {
+                    let _ = ui_tx.send(UiMessage::MyProfile(MyProfile {
+                        name: profile.name,
+                        last_name: profile.last_name,
+                        username: profile.username,
+                        phone: profile.phone,
+                        bio: profile.bio,
+                    }));
+                }
                 let updates_rx = tg.take_updates();
-                let tg = Arc::new(tg);
 
                 let mut peers: HashMap<i64, (String, PeerRef)> = HashMap::new();
-                match refresh_dialogs(&tg, &ui_tx, &mut peers).await {
+                match refresh_dialogs(&tg, &ui_tx, &mut peers, &paths.data()).await {
                     Ok(()) => {
-                        // Warm the avatar cache in the background.
-                        let net_tx = net_tx.clone();
-                        let ui_tx2 = ui_tx.clone();
-                        let peers2 = peers.clone();
-                        tokio::task::spawn(async move {
-                            for id in peers2.keys() {
-                                let _ = net_tx.send(Request::DownloadAvatar { chat_id: *id });
-                            }
-                            // Populate any already-downloaded avatars immediately.
-                            for (id, path) in avatar_files() {
-                                let _ = ui_tx2.send(UiMessage::AvatarReady {
-                                    chat_id: id,
-                                    path: Some(path),
-                                });
-                            }
-                        });
-                        serve(tg, updates_rx, &ui_tx, &mut req_rx, &mut peers, &notify).await;
+                        serve(
+                            tg,
+                            updates_rx,
+                            &ui_tx,
+                            &mut req_rx,
+                            &mut peers,
+                            &notify,
+                            &paths,
+                            account,
+                            notification_view,
+                        )
+                        .await;
                     }
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Could not load chats: {e}")));
+                        let _ = ui_tx.error(format!("Could not load chats: {e}"));
+                        tg.shutdown().await;
                     }
                 }
-                std::future::pending::<()>().await;
             });
         })
         .expect("spawn network thread");
 
-    req_tx
+    EVENT_RECEIVERS
+        .lock()
+        .expect("account events registry lock")
+        .insert(account, Arc::new(Mutex::new(Some(event_rx))));
+
+    NetworkHandle { account, req_tx }
 }
 
-/// Iced subscription: a stream over the network's `UiMessage` channel.
-pub fn network_subscription() -> iced::Subscription<crate::Message> {
-    use iced::futures::stream::{poll_fn, Stream};
+/// Iced subscription for one account's event feed.
+pub fn network_subscription(handle: &NetworkHandle) -> iced::Subscription<AccountEvent> {
+    use iced::futures::stream::poll_fn;
     use std::task::Poll;
 
-    fn stream() -> impl Stream<Item = crate::Message> {
-        // Take the receiver out of the static once; the app only runs one
-        // subscription instance.
-        let mut rx = UI_RX
+    iced::Subscription::run_with(handle.account, |account| {
+        let mut rx = EVENT_RECEIVERS
             .lock()
-            .expect("UI_RX lock")
-            .take()
-            .expect("UI_RX initialized before app run");
-        poll_fn(move |cx| match rx.poll_recv(cx) {
-            Poll::Ready(Some(msg)) => Poll::Ready(Some(crate::Message::Ui(msg))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+            .expect("account events registry lock")
+            .get(account)
+            .and_then(|events| events.lock().expect("account events lock").take());
+        poll_fn(move |cx| match rx.as_mut() {
+            Some(rx) => rx.poll_recv(cx),
+            None => Poll::Pending,
         })
-    }
-    iced::Subscription::run(stream)
+    })
 }
 
 /// A canned demo chat. Titles are owned (not `&'static str`) so the
@@ -465,10 +571,10 @@ fn gradient_fill(pm: &mut tiny_skia::Pixmap, h1: f32, s1: f32, l1: f32, h2: f32,
 }
 
 /// Generates demo photos with tiny-skia, written under `demo/`.
-fn ensure_demo_assets(chats: &[DemoChat]) -> DemoAssets {
+fn ensure_demo_assets(chats: &[DemoChat], cache: &Path) -> DemoAssets {
     use tiny_skia::{Color, Paint, Transform};
 
-    let base = cache_dir().join("demo");
+    let base = cache.join("demo");
     let mut assets = DemoAssets {
         photos: HashMap::new(),
     };
@@ -539,7 +645,7 @@ struct DemoStickerSet {
 /// (simple tiny-skia shapes on transparent background, one shape family per
 /// index). Written under `demo/stickers/<set>/`; deterministic, so repeated
 /// runs reuse the same files.
-fn ensure_demo_stickers() -> Vec<DemoStickerSet> {
+fn ensure_demo_stickers(cache: &Path) -> Vec<DemoStickerSet> {
     use tiny_skia::{Color, Paint, Transform};
 
     let alts = ["😀", "🎉", "❤️", "⭐", "🌙", "🔥", "🍀", "💎", "🎵", "⚡"];
@@ -664,7 +770,7 @@ fn ensure_demo_stickers() -> Vec<DemoStickerSet> {
                     }
                 }
             }
-            let path = cache_dir()
+            let path = cache
                 .join("demo")
                 .join("stickers")
                 .join(short)
@@ -821,9 +927,10 @@ fn demo_participants_init() -> HashMap<i64, Vec<ParticipantRow>> {
 /// image pipeline is exercised. `big=true` extends the first chat (Camille)
 /// to a ~400-message generated history for scroll-performance measurement.
 async fn serve_demo(
-    ui_tx: &mpsc::UnboundedSender<UiMessage>,
+    ui_tx: &AccountUiSender,
     req_rx: &mut mpsc::UnboundedReceiver<Request>,
     big: bool,
+    paths: &AccountPaths,
 ) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -923,7 +1030,7 @@ async fn serve_demo(
         bio: Some("Just trying out tg.".into()),
     }));
 
-    let assets = ensure_demo_assets(&chats.borrow());
+    let assets = ensure_demo_assets(&chats.borrow(), &paths.data());
     // Fake QR sign-in flow (demo): current run generation, 0 = none active.
     let demo_qr_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // "First Last" echo name for the canned profile (empty parts dropped).
@@ -938,7 +1045,7 @@ async fn serve_demo(
         .join(" ")
     };
     // Two canned sticker packs (512x512 generated PNGs) + their picker data.
-    let demo_stickers = ensure_demo_stickers();
+    let demo_stickers = ensure_demo_stickers(&paths.data());
     // Snapshot of the chat list as dialog rows (also used by the
     // create/leave/delete handlers to refresh the UI).
     let build_rows = |chats: &[DemoChat]| -> Vec<ChatRow> {
@@ -1208,9 +1315,6 @@ async fn serve_demo(
     // Next time an incoming message is delivered; typing starts 3 s earlier.
     let mut next_incoming = std::time::Instant::now() + std::time::Duration::from_secs(4);
     let mut typing_sent = false;
-    // Set once `Request::LogOut` is handled: stops the simulated peer
-    // activity so nothing keeps arriving while the UI shows sign-in.
-    let mut logged_out = false;
     // Previous demo QR PNG (unique name per token — the UI caches decoded
     // images by path); removed once the replacement is on screen.
     let mut demo_qr_last: Option<std::path::PathBuf> = None;
@@ -1243,7 +1347,13 @@ async fn serve_demo(
                         msg_id: (id == 1002).then_some(1),
                     });
                 }
-                Request::SendMessage { id, text, reply_to, schedule_at: _ } => {
+                Request::SendMessage {
+                    id,
+                    text,
+                    reply_to,
+                    schedule_at: _,
+                    random_id,
+                } => {
                     let nid = next_id;
                     next_id += 1;
                     // The server would echo the outgoing message back through
@@ -1251,8 +1361,11 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::NewMessage {
                         chat_id: id,
                         id: nid,
+                        random_id: Some(random_id),
+                        upload_token: None,
                         text,
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                         out: true,
                         photo: None,
@@ -1306,8 +1419,11 @@ async fn serve_demo(
                         let _ = ui_tx.send(UiMessage::NewMessage {
                             chat_id: id,
                             id: nid,
+                            random_id: None,
+                            upload_token: Some(token),
                             text: caption,
                             code: vec![],
+                            custom_emoji: vec![],
                             date: now,
                             out: true,
                             photo: is_photo.then_some((640, 480)),
@@ -1362,8 +1478,11 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::NewMessage {
                         chat_id: to_chat,
                         id: nid,
+                        random_id: None,
+                        upload_token: None,
                         text: origin.text,
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                         out: true,
                         photo: origin.photo,
@@ -1395,7 +1514,7 @@ async fn serve_demo(
                     // Demo docs resolve to their canned stand-in file: a real
                     // generated WAV for voice notes (so playback can be exercised),
                     // a text file otherwise.
-                    let path = cache_dir().join("demo");
+                    let path = paths.data().join("demo");
                     let is_voice = msgs_for(chat_id)
                         .iter()
                         .find(|m| m.id == msg_id)
@@ -1416,7 +1535,11 @@ async fn serve_demo(
                         path: Some(file),
                     });
                 }
-                Request::Search { id, query } => {
+                Request::Search {
+                    id,
+                    query,
+                    request_id,
+                } => {
                     let q = query.to_lowercase();
                     let hits: Vec<SearchHit> = if let Some(chat_id) = id {
                         // In-chat: filter the chat's canned history.
@@ -1461,7 +1584,12 @@ async fn serve_demo(
                         hits.truncate(SEARCH_LIMIT);
                         hits
                     };
-                    let _ = ui_tx.send(UiMessage::SearchResults { id, query, hits });
+                    let _ = ui_tx.send(UiMessage::SearchResults {
+                        id,
+                        query,
+                        request_id,
+                        hits,
+                    });
                 }
                 Request::EditMessage { id, msg_id, text } => {
                     edits.insert(msg_id, text.clone());
@@ -1470,12 +1598,16 @@ async fn serve_demo(
                         id: msg_id,
                         text,
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                     });
                 }
-                Request::DeleteMessage { id: _, msg_id } => {
+                Request::DeleteMessage { id, msg_id } => {
                     edits.remove(&msg_id);
-                    let _ = ui_tx.send(UiMessage::MessageDeleted { ids: vec![msg_id] });
+                    let _ = ui_tx.send(UiMessage::MessageDeleted {
+                        chat_id: id,
+                        ids: vec![msg_id],
+                    });
                 }
                 Request::PinMessage { id, msg_id, pin } => {
                     let _ = ui_tx.send(UiMessage::PinnedMessage {
@@ -1534,7 +1666,10 @@ async fn serve_demo(
                     // then serve the current member list.
                     let _ = ui_tx.send(UiMessage::MemberSelfId { id: DEMO_SELF_ID });
                     let rows = parts.borrow().get(&id).cloned().unwrap_or_default();
-                    let _ = ui_tx.send(UiMessage::Participants(rows));
+                    let _ = ui_tx.send(UiMessage::Participants {
+                        chat_id: id,
+                        rows,
+                    });
                 }
                 Request::AdminPromote { id, user_id } | Request::AdminDemote { id, user_id } => {
                     let promote = matches!(req, Request::AdminPromote { .. });
@@ -1611,8 +1746,11 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::NewMessage {
                         chat_id: id,
                         id: nid,
+                        random_id: None,
+                        upload_token: None,
                         text: format!("Topic \u{201c}{title}\u{201d} created"),
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                         out: false,
                         photo: None,
@@ -1636,6 +1774,7 @@ async fn serve_demo(
                     id,
                     text,
                     topic_root,
+                    random_id,
                 } => {
                     let nid = next_id;
                     next_id += 1;
@@ -1645,8 +1784,11 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::NewMessage {
                         chat_id: id,
                         id: nid,
+                        random_id: Some(random_id),
+                        upload_token: None,
                         text,
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                         out: true,
                         photo: None,
@@ -1683,9 +1825,12 @@ async fn serve_demo(
                         }],
                     });
                 }
-                Request::KickParticipant { user_id, .. } => {
+                Request::KickParticipant { id, user_id } => {
                     // The server would confirm through an update; echo it.
-                    let _ = ui_tx.send(UiMessage::ParticipantKicked { user_id });
+                    let _ = ui_tx.send(UiMessage::ParticipantKicked {
+                        chat_id: id,
+                        user_id,
+                    });
                 }
                 Request::Typing { .. } => {}
                 Request::GetStickerSets => {
@@ -1717,6 +1862,7 @@ async fn serve_demo(
                     id,
                     doc_id,
                     access_hash: _,
+                    random_id,
                 } => {
                     let doc = demo_stickers
                         .iter()
@@ -1728,8 +1874,11 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::NewMessage {
                         chat_id: id,
                         id: nid,
+                        random_id: Some(random_id),
+                        upload_token: None,
                         text: String::new(),
                         code: vec![],
+                        custom_emoji: vec![],
                         date: now,
                         out: true,
                         photo: None,
@@ -1802,17 +1951,23 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::SessionRevoked { hash });
                 }
                 Request::ClearCache => {
-                    clear_cache_dirs();
+                    clear_cache_dirs(&paths.data());
                     let _ = ui_tx.send(UiMessage::CacheCleared {
-                        bytes: cache_bytes_on_disk(),
+                        bytes: cache_bytes_on_disk(&paths.data()),
                     });
                 }
                 Request::LogOut => {
-                    // Same local cleanup as the real path, minus the server
-                    // call (the demo has no session to tear down).
-                    purge_session_file();
-                    logged_out = true;
-                    let _ = ui_tx.send(UiMessage::LoggedOut);
+                    // Invalidate the delayed QR task before the final UI event.
+                    demo_qr_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Err(error) = purge_session_file(paths) {
+                        let _ = ui_tx.error(format!(
+                            "Could not remove the local session: {error}"
+                        ));
+                        continue;
+                    }
+                    clear_cache_dirs(&paths.data());
+                    let _ = ui_tx.send(UiMessage::LoggedOut { server_error: None });
+                    return;
                 }
                 Request::QrLoginStart => {
                     // Pseudo-token derived from the current time: every Start
@@ -1828,7 +1983,7 @@ async fn serve_demo(
                         .collect();
                     let png = qr_png_bytes(&login_payload(&token));
                     if let Ok(bytes) = png {
-                        let dir = cache_dir().join("demo");
+                        let dir = paths.data().join("demo");
                         let _ = std::fs::create_dir_all(&dir);
                         let path = dir.join(format!("login-qr-{}.png", short_hash(&token)));
                         let _ = std::fs::write(&path, bytes);
@@ -1859,8 +2014,14 @@ async fn serve_demo(
                                 return;
                             }
                             if i == 3 {
+                                if running.load(Ordering::SeqCst) != gen {
+                                    return;
+                                }
                                 let _ = ui_tx2.send(UiMessage::QrScanConfirmed);
                             }
+                        }
+                        if running.load(Ordering::SeqCst) != gen {
+                            return;
                         }
                         running.store(0, Ordering::SeqCst);
                         let _ = ui_tx2.send(UiMessage::LoginOk {
@@ -1876,7 +2037,7 @@ async fn serve_demo(
             }
         }
         // Simulated peer activity in Camille's chat: typing burst → message.
-        if !logged_out {
+        {
             let now_inst = std::time::Instant::now();
             let typing_on = now_inst + std::time::Duration::from_secs(3) >= next_incoming
                 && now_inst < next_incoming;
@@ -1902,8 +2063,11 @@ async fn serve_demo(
                 let _ = ui_tx.send(UiMessage::NewMessage {
                     chat_id: 1001,
                     id: next_id,
+                    random_id: None,
+                    upload_token: None,
                     text,
                     code: vec![],
+                    custom_emoji: vec![],
                     date,
                     out: false,
                     photo: None,
@@ -1936,8 +2100,9 @@ async fn serve_login(
     session: Arc<FileSession>,
     api_id: i32,
     api_hash: Option<&str>,
-    ui_tx: &mpsc::UnboundedSender<UiMessage>,
+    ui_tx: &AccountUiSender,
     req_rx: &mut mpsc::UnboundedReceiver<Request>,
+    cache: &Path,
     qr_cancel: Arc<std::sync::atomic::AtomicU64>,
 ) {
     let mut token: Option<LoginToken> = None;
@@ -1958,10 +2123,8 @@ async fn serve_login(
             match req {
                 Request::LoginPhone { phone } => {
                     let Some(hash) = api_hash else {
-                        let _ = ui_tx.send(UiMessage::Error(
-                            "API_HASH is missing — rebuild with TG_API_HASH or add it to .env"
-                                .to_string(),
-                        ));
+                        let _ = ui_tx.error("API_HASH is missing — rebuild with TG_API_HASH or add it to .env"
+                            .to_string());
                         continue;
                     };
                     match tg.request_login_code(hash, &phone).await {
@@ -1971,20 +2134,20 @@ async fn serve_login(
                             let _ = ui_tx.send(UiMessage::LoginCodeRequired);
                         }
                         Err(e) => {
-                            let _ = ui_tx
-                                .send(UiMessage::Error(format!("Could not send the code: {e}")));
+                            let _ = ui_tx.error(format!("Could not send the code: {e}"));
                         }
                     }
                 }
                 Request::LoginCode { code } => {
                     let Some(t) = token.as_ref() else {
-                        let _ = ui_tx.send(UiMessage::Error(
-                            "No code request in progress — enter your phone again".to_string(),
-                        ));
+                        let _ = ui_tx.error("No code request in progress — enter your phone again".to_string());
                         continue;
                     };
                     match tg.sign_in(t, &code).await {
                         Ok(Ok(())) => {
+                            // Phone/2FA authentication wins over any detached
+                            // QR poller still completing an older request.
+                            qr_cancel.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             let _ = ui_tx.send(UiMessage::LoginOk {
                                 name: String::new(),
                             });
@@ -1997,19 +2160,17 @@ async fn serve_login(
                         }
                         Ok(Err(SignInError::InvalidCode)) => {
                             let _ =
-                                ui_tx.send(UiMessage::Error("Invalid code, try again".to_string()));
+                                ui_tx.error("Invalid code, try again".to_string());
                         }
                         Ok(Err(SignInError::SignUpRequired)) => {
-                            let _ = ui_tx.send(UiMessage::Error(
-                                "This number is not registered. Sign up in the official Telegram app first (free)"
-                                    .to_string(),
-                            ));
+                            let _ = ui_tx.error("This number is not registered. Sign up in the official Telegram app first (free)"
+                                .to_string());
                         }
                         Ok(Err(e)) => {
-                            let _ = ui_tx.send(UiMessage::Error(format!("Sign in failed: {e}")));
+                            let _ = ui_tx.error(format!("Sign in failed: {e}"));
                         }
                         Err(e) => {
-                            let _ = ui_tx.send(UiMessage::Error(format!("Sign in failed: {e}")));
+                            let _ = ui_tx.error(format!("Sign in failed: {e}"));
                         }
                     }
                 }
@@ -2017,6 +2178,9 @@ async fn serve_login(
                     let Some(t) = password.take() else { continue };
                     match tg.check_password(t, &pwd).await {
                         Ok(Ok(())) => {
+                            // Phone/2FA authentication wins over any detached
+                            // QR poller still completing an older request.
+                            qr_cancel.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             let _ = ui_tx.send(UiMessage::LoginOk {
                                 name: String::new(),
                             });
@@ -2024,11 +2188,10 @@ async fn serve_login(
                         }
                         Ok(Err(new_token)) => {
                             password = Some(new_token);
-                            let _ = ui_tx
-                                .send(UiMessage::Error("Wrong password, try again".to_string()));
+                            let _ = ui_tx.error("Wrong password, try again".to_string());
                         }
                         Err(e) => {
-                            let _ = ui_tx.send(UiMessage::Error(format!("2FA failed: {e}")));
+                            let _ = ui_tx.error(format!("2FA failed: {e}"));
                         }
                     }
                 }
@@ -2050,6 +2213,7 @@ async fn serve_login(
                         api_id,
                         hash.to_string(),
                         ui_tx.clone(),
+                        cache.to_path_buf(),
                         qr_cancel.clone(),
                         qr_success_tx.clone(),
                     );
@@ -2076,7 +2240,8 @@ fn start_qr_login(
     gen: u64,
     api_id: i32,
     api_hash: String,
-    ui_tx: mpsc::UnboundedSender<UiMessage>,
+    ui_tx: AccountUiSender,
+    cache: PathBuf,
     cancel: Arc<std::sync::atomic::AtomicU64>,
     success: tokio::sync::watch::Sender<bool>,
 ) {
@@ -2099,7 +2264,7 @@ fn start_qr_login(
         // recur every QR_POLL_INTERVAL while no scan/confirm happens), so a
         // stuck poller is audible on stderr without flooding a normal session.
         let mut unchanged = 0u32;
-        let dir = cache_dir().join("media");
+        let dir = cache.join("media");
         loop {
             if cancel.load(Ordering::SeqCst) != gen {
                 return;
@@ -2111,6 +2276,9 @@ fn start_qr_login(
                     None => import_login_token(&client, bytes.clone()).await,
                 },
             };
+            if cancel.load(Ordering::SeqCst) != gen {
+                return;
+            }
             match res {
                 Ok(tl::enums::auth::LoginToken::Token(tok)) => {
                     consecutive_errors = 0;
@@ -2134,6 +2302,9 @@ fn start_qr_login(
                                     dir.join(format!("login-qr-{}.png", short_hash(&tok.token)));
                                 match std::fs::write(&path, bytes) {
                                     Ok(()) => {
+                                        if cancel.load(Ordering::SeqCst) != gen {
+                                            return;
+                                        }
                                         let _ = ui_tx.send(UiMessage::QrCodeReady {
                                             path: path.to_string_lossy().into_owned(),
                                         });
@@ -2146,6 +2317,9 @@ fn start_qr_login(
                                         last_png = Some(path);
                                     }
                                     Err(e) => {
+                                        if cancel.load(Ordering::SeqCst) != gen {
+                                            return;
+                                        }
                                         let _ = ui_tx.send(UiMessage::QrLoginFailed {
                                             error: format!("Could not save the QR code: {e}"),
                                         });
@@ -2154,6 +2328,9 @@ fn start_qr_login(
                                 }
                             }
                             Err(e) => {
+                                if cancel.load(Ordering::SeqCst) != gen {
+                                    return;
+                                }
                                 let _ = ui_tx.send(UiMessage::QrLoginFailed {
                                     error: format!("Could not render the QR code: {e}"),
                                 });
@@ -2185,6 +2362,9 @@ fn start_qr_login(
                     // otherwise the chat list comes back empty and a relaunch
                     // shows the QR again.
                     session.set_home_dc_id(mig.dc_id).await;
+                    if cancel.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     eprintln!(
                         "[telegram-rs] qr: server asked to migrate login to DC {} \
                          (token {}), now importing there",
@@ -2193,6 +2373,9 @@ fn start_qr_login(
                     );
                 }
                 Ok(tl::enums::auth::LoginToken::Success(success_res)) => {
+                    if cancel.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     let name = authorization_user_name(&success_res.authorization);
                     eprintln!("[telegram-rs] qr: SUCCESS — finalizing login (self: {name})");
                     let _ = ui_tx.send(UiMessage::LoginOk { name });
@@ -2216,10 +2399,16 @@ fn start_qr_login(
                     backoff = (backoff * 2).min(QR_POLL_MAX_BACKOFF);
                     eprintln!("[telegram-rs] qr sign-in poll failed, backing off: {e}");
                     tokio::time::sleep(backoff).await;
+                    if cancel.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     continue;
                 }
             }
             tokio::time::sleep(QR_POLL_INTERVAL).await;
+            if cancel.load(Ordering::SeqCst) != gen {
+                return;
+            }
         }
     });
 }
@@ -2257,6 +2446,7 @@ fn authorization_user_name(authorization: &tl::enums::auth::Authorization) -> St
 /// sticker document references (for re-sending) and a concurrency cap for
 /// background MTProto transfers.
 struct Downloads {
+    cache: PathBuf,
     photos: Mutex<HashMap<(i64, i32), String>>,
     docs: Mutex<HashMap<(i64, i32), String>>,
     stickers: Mutex<HashMap<(i64, i32), String>>,
@@ -2265,6 +2455,9 @@ struct Downloads {
     sticker_refs: Mutex<HashMap<i64, (i64, Vec<u8>)>>,
     /// On-disk picker thumbnails: `doc_id -> path`.
     thumbs: Mutex<HashMap<i64, String>>,
+    /// Custom emoji paths; `None` marks a queued resolution/download.
+    custom_emoji: Mutex<HashMap<i64, Option<PathBuf>>>,
+    tasks: Mutex<tokio::task::JoinSet<()>>,
     sem: Arc<Semaphore>,
     /// Picker thumbnails use their own small budget so user-initiated
     /// sticker loads never queue behind the startup media backlog
@@ -2274,16 +2467,45 @@ struct Downloads {
 }
 
 impl Downloads {
-    fn new() -> Self {
+    fn new(cache: PathBuf) -> Self {
         Self {
+            cache,
             photos: Mutex::new(HashMap::new()),
             docs: Mutex::new(HashMap::new()),
             stickers: Mutex::new(HashMap::new()),
             sticker_refs: Mutex::new(HashMap::new()),
             thumbs: Mutex::new(HashMap::new()),
+            custom_emoji: Mutex::new(HashMap::new()),
+            tasks: Mutex::new(tokio::task::JoinSet::new()),
             sem: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
             thumb_sem: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
         }
+    }
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        self.tasks.lock().unwrap().spawn(task);
+    }
+
+    async fn shutdown(&self) {
+        let mut tasks = std::mem::replace(
+            &mut *self.tasks.lock().unwrap(),
+            tokio::task::JoinSet::new(),
+        );
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+
+    async fn clear(&self) {
+        // Join before deleting files: aborted tasks cannot recreate cache
+        // entries or emit late Ready events after CacheCleared.
+        self.shutdown().await;
+        self.photos.lock().unwrap().clear();
+        self.docs.lock().unwrap().clear();
+        self.stickers.lock().unwrap().clear();
+        self.sticker_refs.lock().unwrap().clear();
+        self.thumbs.lock().unwrap().clear();
+        self.custom_emoji.lock().unwrap().clear();
+        clear_cache_dirs(&self.cache);
     }
 
     fn path(&self, chat_id: i64, msg_id: i32) -> Option<String> {
@@ -2391,6 +2613,74 @@ fn media_to_row(
 /// Maps a core `MessageInfo` to a display row: splits the media kind into
 /// photo vs document, resolves forward origins against the dialog list and
 /// reuses any already-cached photo path.
+/// Hash all server-provided fields that can affect a history row. `Hash` uses
+/// length-delimited string/sequence encodings, avoiding ambiguous hand-built
+/// signatures such as `id:text.len()` concatenation.
+fn messages_signature(messages: &[tg::model::MessageInfo]) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    fn hash_media(media: &Option<tg::model::MediaKind>, hasher: &mut std::hash::DefaultHasher) {
+        use tg::model::MediaKind;
+        std::mem::discriminant(media).hash(hasher);
+        match media {
+            Some(MediaKind::Photo { width, height }) => (width, height).hash(hasher),
+            Some(
+                MediaKind::Document { name, size }
+                | MediaKind::Gif { name, size }
+                | MediaKind::Sticker { name, size, .. },
+            ) => (name, size).hash(hasher),
+            Some(MediaKind::Video {
+                name,
+                size,
+                duration,
+            }) => (name, size, duration.to_bits()).hash(hasher),
+            Some(MediaKind::Audio {
+                name,
+                size,
+                voice,
+                duration,
+            }) => (name, size, voice, duration.to_bits()).hash(hasher),
+            None => {}
+        }
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    messages.len().hash(&mut hasher);
+    for message in messages {
+        (
+            message.id,
+            &message.text,
+            message.date,
+            message.out,
+            message.reply_to,
+            message.reply_to_top,
+            &message.sender_name,
+            message.sender_id,
+            message.pinned,
+        )
+            .hash(&mut hasher);
+        if let Some(forwarded) = &message.forwarded {
+            (forwarded.chat_id, &forwarded.name).hash(&mut hasher);
+        } else {
+            None::<(Option<i64>, Option<String>)>.hash(&mut hasher);
+        }
+        message.code.len().hash(&mut hasher);
+        for entity in &message.code {
+            (entity.start, entity.end, &entity.block).hash(&mut hasher);
+        }
+        message.custom_emoji.len().hash(&mut hasher);
+        for entity in &message.custom_emoji {
+            (&entity.range, entity.document_id).hash(&mut hasher);
+        }
+        hash_media(&message.media, &mut hasher);
+        message.reactions.len().hash(&mut hasher);
+        for reaction in &message.reactions {
+            (&reaction.emoji, reaction.count, reaction.mine).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 fn msg_row_from_info(
     m: tg::model::MessageInfo,
     chat_id: i64,
@@ -2422,6 +2712,7 @@ fn msg_row_from_info(
                 block: c.block,
             })
             .collect(),
+        custom_emoji: m.custom_emoji,
         date: m.date,
         out: m.out,
         photo_path: photo.as_ref().and_then(|_| downloads.path(chat_id, m.id)),
@@ -2435,6 +2726,7 @@ fn msg_row_from_info(
         forwarded_from,
         uploading: None,
         upload_token: None,
+        random_id: None,
         read: false,
         sender_name: m.sender_name,
         sender_id: m.sender_id,
@@ -2457,23 +2749,28 @@ fn msg_row_from_info(
 /// peer cache stay consistent.
 async fn refresh_dialogs(
     tg: &Telegram,
-    ui_tx: &mpsc::UnboundedSender<UiMessage>,
+    ui_tx: &AccountUiSender,
     peers: &mut HashMap<i64, (String, PeerRef)>,
+    cache: &Path,
 ) -> anyhow::Result<()> {
     let dialogs = tg.get_dialogs().await?;
+    let avatars: HashMap<i64, String> = avatar_files(cache).into_iter().collect();
     peers.clear();
     let rows: Vec<ChatRow> = dialogs
         .iter()
-        .map(|d| {
-            peers.insert(d.id.bot_api_dialog_id(), (d.title.clone(), d.peer_ref));
-            ChatRow {
-                id: d.id.bot_api_dialog_id(),
+        .filter_map(|d| {
+            let id = d.id.bot_api_dialog_id()?;
+            peers.insert(id, (d.title.clone(), d.peer_ref));
+            Some(ChatRow {
+                id,
                 title: d.title.clone(),
                 subtitle: d.last_message.clone().unwrap_or_default(),
                 date: d.last_date.unwrap_or(0),
                 unread: d.unread_count,
-                avatar_path: None,
-            }
+                // `Dialogs` replaces the UI rows, so carry every memoized
+                // avatar instead of blanking photos until the next download.
+                avatar_path: avatars.get(&id).cloned(),
+            })
         })
         .collect();
     let _ = ui_tx.send(UiMessage::Dialogs(rows));
@@ -2488,30 +2785,55 @@ async fn refresh_dialogs(
 /// them one-by-one in this loop made a click on a chat take up to a minute
 /// (every avatar of the dialog list downloaded first).
 async fn serve(
-    tg: Arc<Telegram>,
-    updates_rx: tokio::sync::mpsc::UnboundedReceiver<UpdatesLike>,
-    ui_tx: &mpsc::UnboundedSender<UiMessage>,
+    tg: Telegram,
+    updates_rx: tokio::sync::mpsc::Receiver<UpdatesLike>,
+    ui_tx: &AccountUiSender,
     req_rx: &mut mpsc::UnboundedReceiver<Request>,
     peers: &mut HashMap<i64, (String, PeerRef)>,
     notify_pref: &NotifyPref,
+    paths: &AccountPaths,
+    account: AccountId,
+    notification_view: Arc<NotificationView>,
 ) {
-    let mut updates = tg
+    let mut updates = match tg
         .client()
         .stream_updates(
             updates_rx,
-            UpdatesConfiguration {
-                catch_up: true,
-                update_queue_limit: Some(100),
-            },
+            UpdatesConfiguration { catch_up: true },
         )
-        .await;
+        .await
+    {
+        Ok(updates) => updates,
+        Err(error) => {
+            eprintln!("failed to initialize updates: {error}");
+            tg.shutdown().await;
+            return;
+        }
+    };
 
-    let downloads = Arc::new(Downloads::new());
+    let tg = Arc::new(tg);
+    let downloads = Arc::new(Downloads::new(paths.data()));
+    for (chat_id, (_, peer_ref)) in peers.iter() {
+        spawn_avatar(
+            tg.clone(),
+            ui_tx.clone(),
+            downloads.clone(),
+            *chat_id,
+            *peer_ref,
+        );
+    }
+    for (chat_id, path) in avatar_files(&paths.data()) {
+        let _ = ui_tx.send(UiMessage::AvatarReady {
+            chat_id,
+            path: Some(path),
+        });
+    }
+    let notifications_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
     let refresh = std::time::Duration::from_secs(15);
     let mut last_refresh = std::time::Instant::now();
     let mut open_id: Option<i64> = None;
-    let mut open_sig: Option<(usize, String)> = None;
+    let mut open_sig: Option<u64> = None;
     // Bot-api id of the signed-in user, resolved lazily on the first
     // member-list fetch (sent to the UI as `MemberSelfId`).
     let mut self_id: Option<i64> = None;
@@ -2519,32 +2841,44 @@ async fn serve(
     let save_every = std::time::Duration::from_secs(30);
     let mut last_save = std::time::Instant::now();
     let session = tg.session().clone();
+    let session_path = paths.session();
+    let account_key = account.to_string();
 
     // Latest search request + when it was last actually run (throttle).
-    let mut last_search: Option<(Option<i64>, String, std::time::Instant)> = None;
+    let mut last_search: Option<(Option<i64>, String, u64, std::time::Instant)> = None;
 
     let started = std::time::Instant::now();
     let grace = std::time::Duration::from_secs(10);
 
-    loop {
+    let server_error;
+    'session: loop {
         let pending_in: Vec<Request> = std::iter::from_fn(|| req_rx.try_recv().ok()).collect();
 
         // Coalesce Search requests (the UI sends one per keystroke): keep the
         // latest query per mode, and split them from the interactive work.
-        let mut searches: Vec<(Option<i64>, String)> = Vec::new();
+        let mut searches: Vec<(Option<i64>, String, u64)> = Vec::new();
         let count = pending_in.len();
         let mut pending: Vec<Request> = Vec::with_capacity(count);
         for r in pending_in {
             match r {
-                Request::Search { id, query } => {
-                    searches.retain(|(m, _)| *m != id);
-                    searches.push((id, query.trim().to_string()));
+                Request::Search {
+                    id,
+                    query,
+                    request_id,
+                } => {
+                    searches.retain(|(m, _, _)| *m != id);
+                    searches.push((id, query.trim().to_string(), request_id));
                 }
                 other => pending.push(other),
             }
         }
         prioritize(&mut pending);
         for req in pending {
+            if matches!(&req, Request::LogOut) {
+                notifications_active.store(false, std::sync::atomic::Ordering::SeqCst);
+                server_error = tg.log_out().await.err().map(|error| error.to_string());
+                break 'session;
+            }
             if let Request::OpenChat { id } = req {
                 open_id = Some(id);
                 open_sig = None;
@@ -2553,20 +2887,26 @@ async fn serve(
         }
         // Run throttled searches: re-running the same query within the window
         // is skipped (typing floods → one MTProto round-trip per pause).
-        for (mode, query) in &searches {
-            let throttled = last_search
-                .as_ref()
-                .is_some_and(|(m, q, t)| m == mode && q == query && t.elapsed() < SEARCH_THROTTLE);
+        for (mode, query, request_id) in &searches {
+            let throttled = last_search.as_ref().is_some_and(|(m, q, r, t)| {
+                m == mode && q == query && r == request_id && t.elapsed() < SEARCH_THROTTLE
+            });
             if throttled {
                 continue;
             }
-            last_search = Some((*mode, query.clone(), std::time::Instant::now()));
+            last_search = Some((
+                *mode,
+                query.clone(),
+                *request_id,
+                std::time::Instant::now(),
+            ));
             handle_request(
                 &tg,
                 ui_tx,
                 Request::Search {
                     id: *mode,
                     query: query.clone(),
+                    request_id: *request_id,
                 },
                 peers,
                 &downloads,
@@ -2580,12 +2920,7 @@ async fn serve(
             if let Some(open) = open_id {
                 if let Some((title, peer_ref)) = peers.get(&open) {
                     if let Ok(msgs) = tg.get_messages(peer_ref, MESSAGE_LIMIT).await {
-                        let sig = (
-                            msgs.len(),
-                            msgs.iter()
-                                .map(|m| format!("{}:{}", m.id, m.text.len()))
-                                .collect::<String>(),
-                        );
+                        let sig = messages_signature(&msgs);
                         if Some(&sig) != open_sig.as_ref() {
                             open_sig = Some(sig);
                             let rows: Vec<MsgRow> = msgs
@@ -2597,6 +2932,14 @@ async fn serve(
                                 title: title.clone(),
                                 rows,
                             });
+                            spawn_custom_emoji_downloads(
+                                &tg,
+                                ui_tx,
+                                &downloads,
+                                msgs.iter().flat_map(|message| {
+                                    message.custom_emoji.iter().map(|entity| entity.document_id)
+                                }),
+                            );
                             // Warm photo thumbnails for any new photo messages.
                             for m in &msgs {
                                 if matches!(m.media, Some(tg::model::MediaKind::Photo { .. })) {
@@ -2628,51 +2971,100 @@ async fn serve(
 
         if last_save.elapsed() >= save_every {
             last_save = std::time::Instant::now();
-            if let Err(e) = tg::session::save(&session, &session_path()) {
+            if let Err(e) = save_secure(&session, &session_path, &account_key) {
                 eprintln!("session save failed: {e}");
             }
         }
 
-        if let Ok(Ok(update)) =
-            tokio::time::timeout(std::time::Duration::from_millis(200), updates.next()).await
-        {
+        let dispatch = |update| {
             if started.elapsed() >= grace {
-                // A message for a chat that is *not* open rings a desktop
-                // notification.
-                if let Update::NewMessage(ref msg) = update {
+                // Startup grace suppresses only desktop notifications; every
+                // update must still reach state or reconnect history is lost.
+                // Visibility is global: inactive accounts always notify, while
+                // the active account suppresses only its currently open chat.
+                if let Update::NewMessage(msg) = &update {
                     if let Some(peer) = msg.peer() {
-                        let cid = peer.id().bot_api_dialog_id();
-                        if open_id != Some(cid) && notify_pref.enabled() {
-                            let title = peers
-                                .get(&cid)
-                                .map(|(t, _)| t.clone())
-                                .unwrap_or_else(|| "Message".to_string());
-                            notify_new_message(
-                                open_id,
-                                cid,
-                                &title,
-                                &crate::state::preview_text(msg.text(), &None, &None, &None),
-                            );
+                        if let Some(cid) = peer.id().bot_api_dialog_id() {
+                            if notify_pref.enabled() {
+                                let title = peers
+                                    .get(&cid)
+                                    .map(|(t, _)| t.clone())
+                                    .unwrap_or_else(|| "Message".to_string());
+                                notify_new_message_guarded(
+                                    account,
+                                    cid,
+                                    &title,
+                                    &crate::state::preview_text(
+                                        msg.text(),
+                                        &None,
+                                        &None,
+                                        &None,
+                                    ),
+                                    notification_view.clone(),
+                                    notifications_active.clone(),
+                                );
+                            }
                         }
                     }
                 }
-                handle_update(ui_tx, update, peers);
             }
+            handle_update(&tg, ui_tx, &downloads, update, peers, open_id);
+        };
+        if let Ok(Ok(update)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), updates.next()).await
+        {
+            dispatch(update);
+        }
+        // UpdateStream exposes no non-blocking drain; a buffered item still
+        // polls ready, so a 1 ms budget only costs the empty-queue exit.
+        while let Ok(Ok(update)) =
+            tokio::time::timeout(std::time::Duration::from_millis(1), updates.next()).await
+        {
+            dispatch(update);
         }
     }
+
+    // No transfer, upload, periodic save or update may outlive local logout.
+    downloads.shutdown().await;
+    tg.shutdown().await;
+    if let Err(error) = purge_session_file(paths) {
+        let _ = ui_tx.error(format!(
+            "Could not remove the local session: {error}"
+        ));
+        return;
+    }
+    clear_cache_dirs(&paths.data());
+    let _ = ui_tx.send(UiMessage::LoggedOut { server_error });
 }
 
 fn handle_update(
-    ui_tx: &mpsc::UnboundedSender<UiMessage>,
+    tg: &Arc<Telegram>,
+    ui_tx: &AccountUiSender,
+    downloads: &Arc<Downloads>,
     update: Update,
     peers: &HashMap<i64, (String, PeerRef)>,
+    open_id: Option<i64>,
 ) {
     match update {
         Update::NewMessage(msg) => {
             if let Some(peer) = msg.peer() {
-                let chat_id = peer.id().bot_api_dialog_id();
+                let Some(chat_id) = peer.id().bot_api_dialog_id() else {
+                    return;
+                };
                 let (photo, doc, sticker) =
                     media_to_row(tg::client::media_kind(msg.media().as_ref()));
+                let custom_emoji = msg
+                    .fmt_entities()
+                    .map(|entities| {
+                        tg::custom_emoji::extract_custom_emoji(msg.text(), entities)
+                    })
+                    .unwrap_or_default();
+                spawn_custom_emoji_downloads(
+                    tg,
+                    ui_tx,
+                    downloads,
+                    custom_emoji.iter().map(|entity| entity.document_id),
+                );
                 let forwarded_from = msg.forward_header().as_ref().and_then(|h| {
                     // Same resolution as history rows: the header's plain name
                     // wins, else look up the origin chat in the dialog list.
@@ -2683,7 +3075,6 @@ fn handle_update(
                 let is_private = matches!(
                     msg.peer_id().kind(),
                     grammers_session::types::PeerKind::User
-                        | grammers_session::types::PeerKind::UserSelf
                 );
                 let sender_name = if is_private {
                     None
@@ -2693,11 +3084,13 @@ fn handle_update(
                 let sender_id = if is_private {
                     None
                 } else {
-                    msg.sender_id().map(|id| id.bot_api_dialog_id())
+                    msg.sender_id().and_then(|id| id.bot_api_dialog_id())
                 };
                 let _ = ui_tx.send(UiMessage::NewMessage {
                     chat_id,
                     id: msg.id(),
+                    random_id: None,
+                    upload_token: None,
                     text: msg.text().to_string(),
                     code: code_entities_of(&msg)
                         .into_iter()
@@ -2707,7 +3100,8 @@ fn handle_update(
                             block: c.block,
                         })
                         .collect(),
-                    date: msg.date().timestamp() as i32,
+                    custom_emoji,
+                    date: msg.date().as_second() as i32,
                     out: msg.outgoing(),
                     photo,
                     doc,
@@ -2737,30 +3131,62 @@ fn handle_update(
         }
         Update::MessageEdited(msg) => {
             if let Some(peer) = msg.peer() {
+                let Some(chat_id) = peer.id().bot_api_dialog_id() else {
+                    return;
+                };
+                let custom_emoji = msg
+                    .fmt_entities()
+                    .map(|entities| {
+                        tg::custom_emoji::extract_custom_emoji(msg.text(), entities)
+                    })
+                    .unwrap_or_default();
+                spawn_custom_emoji_downloads(
+                    tg,
+                    ui_tx,
+                    downloads,
+                    custom_emoji.iter().map(|entity| entity.document_id),
+                );
                 let _ = ui_tx.send(UiMessage::MessageEdited {
-                    chat_id: peer.id().bot_api_dialog_id(),
+                    chat_id,
                     id: msg.id(),
                     text: msg.text().to_string(),
                     code: vec![],
-                    date: msg.date().timestamp() as i32,
+                    custom_emoji,
+                    date: msg.date().as_second() as i32,
                 });
             }
         }
         Update::MessageDeleted(m) => {
-            let _ = ui_tx.send(UiMessage::MessageDeleted {
-                ids: m.messages().to_vec(),
-            });
+            // Non-channel deletion updates carry no peer, and the UI only
+            // tracks message ids for the open chat. Channel updates are
+            // self-scoping and must not depend on which chat is open.
+            let chat_id = m
+                .channel_id()
+                .and_then(|id| {
+                    grammers_session::types::PeerId::channel(id)?.bot_api_dialog_id()
+                })
+                .or(open_id);
+            if let Some(chat_id) = chat_id {
+                let _ = ui_tx.send(UiMessage::MessageDeleted {
+                    chat_id,
+                    ids: m.messages().to_vec(),
+                });
+            }
         }
         Update::Raw(raw) => match &*raw {
             grammers_client::tl::enums::Update::ReadHistoryInbox(u) => {
-                let id = grammers_session::types::PeerId::from(u.peer.clone()).bot_api_dialog_id();
+                let Some(id) = grammers_session::types::PeerId::from(u.peer.clone()).bot_api_dialog_id() else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::UnreadCount {
                     chat_id: id,
                     count: u.still_unread_count.max(0),
                 });
             }
             grammers_client::tl::enums::Update::ReadHistoryOutbox(u) => {
-                let id = grammers_session::types::PeerId::from(u.peer.clone()).bot_api_dialog_id();
+                let Some(id) = grammers_session::types::PeerId::from(u.peer.clone()).bot_api_dialog_id() else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::ChatRead { id });
                 let _ = ui_tx.send(UiMessage::OutboxRead {
                     chat_id: id,
@@ -2768,35 +3194,57 @@ fn handle_update(
                 });
             }
             grammers_client::tl::enums::Update::UserTyping(u) => {
+                let Some(chat_id) = grammers_session::types::PeerId::user(u.user_id)
+                    .and_then(|id| id.bot_api_dialog_id())
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::PeerTyping {
-                    chat_id: grammers_session::types::PeerId::user(u.user_id).bot_api_dialog_id(),
+                    chat_id,
                     typing: !action_is_cancel(&u.action),
                 });
             }
             grammers_client::tl::enums::Update::ChatUserTyping(u) => {
+                let Some(chat_id) = grammers_session::types::PeerId::chat(u.chat_id)
+                    .and_then(|id| id.bot_api_dialog_id())
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::PeerTyping {
-                    chat_id: grammers_session::types::PeerId::chat(u.chat_id).bot_api_dialog_id(),
+                    chat_id,
                     typing: !action_is_cancel(&u.action),
                 });
             }
             grammers_client::tl::enums::Update::ChannelUserTyping(u) => {
+                let Some(chat_id) = grammers_session::types::PeerId::channel(u.channel_id)
+                    .and_then(|id| id.bot_api_dialog_id())
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::PeerTyping {
-                    chat_id: grammers_session::types::PeerId::channel(u.channel_id)
-                        .bot_api_dialog_id(),
+                    chat_id,
                     typing: !action_is_cancel(&u.action),
                 });
             }
             grammers_client::tl::enums::Update::PinnedMessages(u) => {
+                let Some(chat_id) = grammers_session::types::PeerId::from(u.peer.clone())
+                    .bot_api_dialog_id()
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::PinnedMessage {
-                    chat_id: grammers_session::types::PeerId::from(u.peer.clone())
-                        .bot_api_dialog_id(),
+                    chat_id,
                     msg_id: u.messages.last().copied(),
                 });
             }
             grammers_client::tl::enums::Update::PinnedChannelMessages(u) => {
+                let Some(chat_id) = grammers_session::types::PeerId::channel(u.channel_id)
+                    .and_then(|id| id.bot_api_dialog_id())
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::PinnedMessage {
-                    chat_id: grammers_session::types::PeerId::channel(u.channel_id)
-                        .bot_api_dialog_id(),
+                    chat_id,
                     msg_id: u.messages.last().copied(),
                 });
             }
@@ -2820,9 +3268,13 @@ fn handle_update(
                         chips
                     }
                 };
+                let Some(chat_id) = grammers_session::types::PeerId::from(u.peer.clone())
+                    .bot_api_dialog_id()
+                else {
+                    return;
+                };
                 let _ = ui_tx.send(UiMessage::MessageReactions {
-                    chat_id: grammers_session::types::PeerId::from(u.peer.clone())
-                        .bot_api_dialog_id(),
+                    chat_id,
                     msg_id: u.msg_id,
                     reactions,
                 });
@@ -2854,7 +3306,7 @@ fn forward_name(
     let chat_id = h
         .from_id
         .as_ref()
-        .map(|peer| grammers_session::types::PeerId::from(peer.clone()).bot_api_dialog_id())?;
+        .and_then(|peer| grammers_session::types::PeerId::from(peer.clone()).bot_api_dialog_id())?;
     peers.get(&chat_id).map(|(title, _)| title.clone())
 }
 
@@ -2903,9 +3355,152 @@ fn participant_to_bridge(p: tg::model::ParticipantRow) -> ParticipantRow {
     }
 }
 
+/// Sends plain or topic text with the UI's random id so the server response
+/// can replace the optimistic row instead of leaving a duplicate behind.
+async fn send_text(
+    tg: &Telegram,
+    peer: PeerRef,
+    text: &str,
+    reply_to: Option<i32>,
+    topic_root: Option<i32>,
+    schedule_at: Option<i64>,
+    random_id: i64,
+) -> anyhow::Result<i32> {
+    let reply_to = reply_to.map_or_else(
+        || {
+            topic_root.map(|root| {
+                tl::enums::InputReplyTo::Message(tl::types::InputReplyToMessage {
+                    reply_to_msg_id: 0,
+                    top_msg_id: Some(root),
+                    reply_to_peer_id: None,
+                    quote_text: None,
+                    quote_entities: None,
+                    quote_offset: None,
+                    quote_rich: None,
+                    poll_option: None,
+                    monoforum_peer_id: None,
+                    todo_item_id: None,
+                })
+            })
+        },
+        |msg_id| {
+            Some(tl::enums::InputReplyTo::Message(
+                tl::types::InputReplyToMessage {
+                    reply_to_msg_id: msg_id,
+                    top_msg_id: None,
+                    reply_to_peer_id: None,
+                    quote_text: None,
+                    quote_entities: None,
+                    quote_offset: None,
+                    quote_rich: None,
+                    poll_option: None,
+                    monoforum_peer_id: None,
+                    todo_item_id: None,
+                },
+            ))
+        },
+    );
+    let updates = tg
+        .client()
+        .invoke(&tl::functions::messages::SendMessage {
+            no_webpage: false,
+            silent: false,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            rich_message: None,
+            invert_media: false,
+            allow_paid_floodskip: false,
+            peer: peer.into(),
+            reply_to,
+            message: text.to_string(),
+            random_id,
+            reply_markup: None,
+            entities: None,
+            schedule_date: schedule_at.map(|secs| secs as i32),
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+        })
+        .await?;
+    sent_message_id(updates, random_id)
+        .ok_or_else(|| anyhow::anyhow!("server returned no id for the sent message"))
+}
+
+fn sent_message_id(updates: tl::enums::Updates, random_id: i64) -> Option<i32> {
+    fn from_updates(updates: &[tl::enums::Update], random_id: i64) -> Option<i32> {
+        updates
+            .iter()
+            .find_map(|update| match update {
+                tl::enums::Update::MessageId(u) if u.random_id == random_id => Some(u.id),
+                _ => None,
+            })
+            .or_else(|| {
+                updates.iter().find_map(|update| match update {
+                    tl::enums::Update::NewMessage(u) => match &u.message {
+                        tl::enums::Message::Message(m) => Some(m.id),
+                        tl::enums::Message::Service(m) => Some(m.id),
+                        tl::enums::Message::Empty(m) => Some(m.id),
+                    },
+                    tl::enums::Update::NewChannelMessage(u) => match &u.message {
+                        tl::enums::Message::Message(m) => Some(m.id),
+                        tl::enums::Message::Service(m) => Some(m.id),
+                        tl::enums::Message::Empty(m) => Some(m.id),
+                    },
+                    _ => None,
+                })
+            })
+    }
+
+    match updates {
+        tl::enums::Updates::UpdateShortSentMessage(u) => Some(u.id),
+        tl::enums::Updates::Updates(u) => from_updates(&u.updates, random_id),
+        tl::enums::Updates::Combined(u) => from_updates(&u.updates, random_id),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn echo_sent(
+    ui_tx: &AccountUiSender,
+    chat_id: i64,
+    id: i32,
+    text: String,
+    date: i32,
+    reply_to: Option<i32>,
+    reply_to_top: Option<i32>,
+    random_id: Option<i64>,
+    upload_token: Option<u64>,
+) {
+    let _ = ui_tx.send(UiMessage::NewMessage {
+        chat_id,
+        id,
+        random_id,
+        upload_token,
+        text,
+        code: vec![],
+        custom_emoji: vec![],
+        date,
+        out: true,
+        photo: None,
+        doc: None,
+        sticker: None,
+        reply_to,
+        reply_to_top,
+        forwarded_from: None,
+        sender_name: None,
+        sender_id: None,
+        reactions: vec![],
+    });
+}
+
 async fn handle_request(
     tg: &Arc<Telegram>,
-    ui_tx: &mpsc::UnboundedSender<UiMessage>,
+    ui_tx: &AccountUiSender,
     req: Request,
     peers: &mut HashMap<i64, (String, PeerRef)>,
     downloads: &Arc<Downloads>,
@@ -2936,6 +3531,14 @@ async fn handle_request(
                         title: title.clone(),
                         rows: msgs.clone(),
                     });
+                    spawn_custom_emoji_downloads(
+                        tg,
+                        ui_tx,
+                        downloads,
+                        msgs.iter().flat_map(|message| {
+                            message.custom_emoji.iter().map(|entity| entity.document_id)
+                        }),
+                    );
                     // Fetch photo thumbnails asynchronously: the conversation
                     // is shown immediately, thumbnails stream in as they come.
                     for m in &msgs {
@@ -2978,11 +3581,15 @@ async fn handle_request(
                     }
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load messages: {e}")));
+                    let _ = ui_tx.error_scoped(
+                        format!("Could not load messages: {e}"),
+                        Some(id),
+                        None,
+                    );
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::DownloadAvatar { chat_id } => {
@@ -2996,21 +3603,51 @@ async fn handle_request(
                 );
             }
         }
-        Request::SendMessage { id, text, reply_to, schedule_at } => match peers.get(&id) {
+        Request::SendMessage {
+            id,
+            text,
+            reply_to,
+            schedule_at,
+            random_id,
+        } => match peers.get(&id) {
             Some((_, peer_ref)) => {
-                let schedule = schedule_at.map(|secs| {
-                    std::time::SystemTime::UNIX_EPOCH
-                        + std::time::Duration::from_secs(secs as u64)
-                });
-                if let Err(e) = tg
-                    .send_message(peer_ref, &text, reply_to, schedule)
-                    .await
+                match send_text(
+                    tg,
+                    *peer_ref,
+                    &text,
+                    reply_to,
+                    None,
+                    schedule_at,
+                    random_id,
+                )
+                .await
                 {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                    Ok(msg_id) => {
+                        let date = schedule_at.unwrap_or_else(|| {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs() as i64
+                        }) as i32;
+                        echo_sent(
+                            ui_tx,
+                            id,
+                            msg_id,
+                            text,
+                            date,
+                            reply_to,
+                            reply_to,
+                            Some(random_id),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        let _ = ui_tx.error_scoped(format!("Send failed: {e}"), Some(id), None);
+                    }
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::SendMedia {
@@ -3033,7 +3670,8 @@ async fn handle_request(
                 token,
             ),
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                cleanup_clipboard_temp(&downloads.cache, std::path::Path::new(&path));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::ForwardMessage {
@@ -3043,21 +3681,21 @@ async fn handle_request(
         } => match (peers.get(&from_chat), peers.get(&to_chat)) {
             (Some((_, from_peer)), Some((_, to_peer))) => {
                 if let Err(e) = tg.forward_message(from_peer, msg_id, to_peer).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Forward failed: {e}")));
+                    let _ = ui_tx.error(format!("Forward failed: {e}"));
                 }
             }
             _ => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(from_chat), None);
             }
         },
         Request::SendReaction { id, msg_id, emoji } => match peers.get(&id) {
             Some((_, peer_ref)) => {
                 if let Err(e) = tg.send_reaction(peer_ref, msg_id, &emoji).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Reaction failed: {e}")));
+                    let _ = ui_tx.error_scoped(format!("Reaction failed: {e}"), Some(id), None);
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::DownloadDoc { chat_id, msg_id } => {
@@ -3088,6 +3726,7 @@ async fn handle_request(
             id,
             doc_id,
             access_hash,
+            random_id,
         } => match peers.get(&id) {
             Some((_, peer_ref)) => {
                 let file_reference = downloads
@@ -3097,15 +3736,34 @@ async fn handle_request(
                     .get(&doc_id)
                     .map(|(_, r)| r.clone())
                     .unwrap_or_default();
-                if let Err(e) = tg
+                match tg
                     .send_sticker(peer_ref, doc_id, access_hash, file_reference, None)
                     .await
                 {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                    Ok(msg_id) => {
+                        let date = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs() as i32;
+                        echo_sent(
+                            ui_tx,
+                            id,
+                            msg_id,
+                            String::new(),
+                            date,
+                            None,
+                            None,
+                            Some(random_id),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        let _ = ui_tx.error_scoped(format!("Send failed: {e}"), Some(id), None);
+                    }
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::GetStickerSets => match tg.sticker_sets().await {
@@ -3143,9 +3801,7 @@ async fn handle_request(
                 let _ = ui_tx.send(UiMessage::StickerSets(bridge_sets));
             }
             Err(e) => {
-                let _ = ui_tx.send(UiMessage::Error(format!(
-                    "Could not load sticker packs: {e}"
-                )));
+                let _ = ui_tx.error(format!("Could not load sticker packs: {e}"));
             }
         },
         Request::GetMe => match tg.get_me().await {
@@ -3159,7 +3815,7 @@ async fn handle_request(
                 }));
             }
             Err(e) => {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not load profile: {e}")));
+                let _ = ui_tx.error(format!("Could not load profile: {e}"));
             }
         },
         Request::UpdateProfile {
@@ -3168,7 +3824,7 @@ async fn handle_request(
             bio,
         } => {
             if let Err(e) = tg.update_profile(first_name, last_name, bio).await {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not update profile: {e}")));
+                let _ = ui_tx.error(format!("Could not update profile: {e}"));
             }
             // Echo the refreshed profile either way (server state is the truth).
             match tg.get_me().await {
@@ -3182,7 +3838,7 @@ async fn handle_request(
                     }));
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load profile: {e}")));
+                    let _ = ui_tx.error(format!("Could not load profile: {e}"));
                 }
             }
         }
@@ -3201,38 +3857,35 @@ async fn handle_request(
                 let _ = ui_tx.send(UiMessage::Sessions(sessions));
             }
             Err(e) => {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not list sessions: {e}")));
+                let _ = ui_tx.error(format!("Could not list sessions: {e}"));
             }
         },
         Request::RevokeSession { hash } => {
             if let Err(e) = tg.revoke_session(hash).await {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not revoke session: {e}")));
+                let _ = ui_tx.error(format!("Could not revoke session: {e}"));
             } else {
                 let _ = ui_tx.send(UiMessage::SessionRevoked { hash });
             }
         }
         Request::ClearCache => {
-            clear_cache_dirs();
+            downloads.clear().await;
             let _ = ui_tx.send(UiMessage::CacheCleared {
-                bytes: cache_bytes_on_disk(),
+                bytes: cache_bytes_on_disk(&downloads.cache),
             });
         }
-        Request::LogOut => {
-            // Best-effort server-side logout; the local session is dropped
-            // either way so the next launch starts from the sign-in screen.
-            let _ = tg.log_out().await;
-            purge_session_file();
-            // NOTE(limitation): the running MTProto connection stays alive
-            // until the next app launch (no runtime re-init yet); pushes may
-            // still arrive while the UI shows the sign-in screen.
-            let _ = ui_tx.send(UiMessage::LoggedOut);
-        }
-        Request::Search { id, query } => {
+        // Logout is intercepted by `serve` so it can stop tasks and the runner.
+        Request::LogOut => {}
+        Request::Search {
+            id,
+            query,
+            request_id,
+        } => {
             if query.is_empty() {
                 // Nothing typed: clear the results instead of listing "all".
                 let _ = ui_tx.send(UiMessage::SearchResults {
                     id,
                     query: String::new(),
+                    request_id,
                     hits: Vec::new(),
                 });
                 return;
@@ -3244,7 +3897,7 @@ async fn handle_request(
             } else {
                 None
             };
-            let hits = match from {
+            let hits: Vec<SearchHit> = match from {
                 // In-chat search.
                 Some((chat_id, title, Some(peer_ref))) => {
                     match tg.search_chat(&peer_ref, &query, SEARCH_LIMIT).await {
@@ -3257,7 +3910,11 @@ async fn handle_request(
                             })
                             .collect(),
                         Err(e) => {
-                            let _ = ui_tx.send(UiMessage::Error(format!("Search failed: {e}")));
+                            let _ = ui_tx.error_scoped(
+                                format!("Search failed: {e}"),
+                                Some(chat_id),
+                                Some(request_id),
+                            );
                             return;
                         }
                     }
@@ -3279,31 +3936,48 @@ async fn handle_request(
                         })
                         .collect(),
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Search failed: {e}")));
+                        let _ = ui_tx.error_scoped(
+                            format!("Search failed: {e}"),
+                            id,
+                            Some(request_id),
+                        );
                         return;
                     }
                 },
             };
-            let _ = ui_tx.send(UiMessage::SearchResults { id, query, hits });
+            spawn_custom_emoji_downloads(
+                tg,
+                ui_tx,
+                downloads,
+                hits.iter().flat_map(|hit| {
+                    hit.row.custom_emoji.iter().map(|entity| entity.document_id)
+                }),
+            );
+            let _ = ui_tx.send(UiMessage::SearchResults {
+                id,
+                query,
+                request_id,
+                hits,
+            });
         }
         Request::EditMessage { id, msg_id, text } => match peers.get(&id) {
             Some((_, peer_ref)) => {
                 if let Err(e) = tg.edit_message(peer_ref, msg_id, &text).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Edit failed: {e}")));
+                    let _ = ui_tx.error_scoped(format!("Edit failed: {e}"), Some(id), None);
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::DeleteMessage { id, msg_id } => match peers.get(&id) {
             Some((_, peer_ref)) => {
                 if let Err(e) = tg.delete_message(peer_ref, msg_id).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Delete failed: {e}")));
+                    let _ = ui_tx.error_scoped(format!("Delete failed: {e}"), Some(id), None);
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::PinMessage { id, msg_id, pin } => match peers.get(&id) {
@@ -3321,12 +3995,12 @@ async fn handle_request(
                         });
                     }
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Pin failed: {e}")));
+                        let _ = ui_tx.error_scoped(format!("Pin failed: {e}"), Some(id), None);
                     }
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::CreateChannel {
@@ -3344,41 +4018,65 @@ async fn handle_request(
                     .filter_map(|m| peers.get(m).map(|(_, p)| *p))
                     .collect();
                 if refs.is_empty() {
-                    tg.create_channel(&title, &about, true).await
+                    tg.create_channel(&title, &about, true)
+                        .await
+                        .map_err(anyhow::Error::new)
                 } else {
                     match tg.create_group(&title, &refs).await {
                         Ok(id) => Ok(id),
-                        Err(_) => tg.create_channel(&title, &about, true).await,
+                        Err(_) => tg
+                            .create_channel(&title, &about, true)
+                            .await
+                            .map_err(anyhow::Error::new),
                     }
                 }
             } else {
-                tg.create_channel(&title, &about, false).await
+                tg.create_channel(&title, &about, false)
+                    .await
+                    .map_err(anyhow::Error::new)
             };
             match result {
                 Ok(id) => {
-                    // The new chat must be resolvable before the UI opens it.
-                    let _ = refresh_dialogs(tg, ui_tx, peers).await;
-                    let _ = ui_tx.send(UiMessage::ChatCreated { id });
+                    // Opening sends OpenChat immediately, so never announce the
+                    // creation until the refreshed peer cache can resolve it.
+                    match refresh_dialogs(tg, ui_tx, peers, &downloads.cache).await {
+                        Ok(()) if peers.contains_key(&id) => {
+                            let _ = ui_tx.send(UiMessage::ChatCreated { id });
+                        }
+                        Ok(()) => {
+                            let _ = ui_tx.error("Chat was created, but is not available yet");
+                        }
+                        Err(error) => {
+                            let _ = ui_tx.error(format!("Chat was created, but could not be loaded: {error}"));
+                        }
+                    }
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not create chat: {e}")));
+                    let _ = ui_tx.error(format!("Could not create chat: {e}"));
                 }
             }
         }
         Request::LeaveChat { id } | Request::DeleteChat { id } => {
             let result = match peers.get(&id) {
-                Some((_, peer_ref)) => tg.leave_chat(peer_ref).await,
+                Some((_, peer_ref)) => tg
+                    .leave_chat(peer_ref)
+                    .await
+                    .map_err(anyhow::Error::new),
                 None => Err(anyhow::anyhow!("unknown chat")),
             };
             match result {
                 Ok(()) => {
                     peers.remove(&id);
                     // Keep the list in sync (subtitle/date of the gone chat).
-                    let _ = refresh_dialogs(tg, ui_tx, peers).await;
+                    let _ = refresh_dialogs(tg, ui_tx, peers, &downloads.cache).await;
                     let _ = ui_tx.send(UiMessage::ChatGone { id });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not remove the chat: {e}")));
+                    let _ = ui_tx.error_scoped(
+                        format!("Could not remove the chat: {e}"),
+                        Some(id),
+                        None,
+                    );
                 }
             }
         }
@@ -3386,14 +4084,14 @@ async fn handle_request(
             Some((_, peer_ref)) => match tg.edit_chat_title(peer_ref, &title).await {
                 Ok(()) => {
                     // Refreshed list carries the new title.
-                    let _ = refresh_dialogs(tg, ui_tx, peers).await;
+                    let _ = refresh_dialogs(tg, ui_tx, peers, &downloads.cache).await;
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Rename failed: {e}")));
+                    let _ = ui_tx.error_scoped(format!("Rename failed: {e}"), Some(id), None);
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::GetChatInfo { id } => match peers.get(&id) {
@@ -3402,17 +4100,21 @@ async fn handle_request(
                     let _ = ui_tx.send(UiMessage::ChatInfo(chat_detail_to_bridge(detail)));
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load info: {e}")));
+                    let _ = ui_tx.error_scoped(format!("Could not load info: {e}"), Some(id), None);
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::SetMuted { id, muted } => {
             if let Some((_, peer_ref)) = peers.get(&id) {
                 if let Err(e) = tg.set_muted(peer_ref, muted).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not update mute: {e}")));
+                    let _ = ui_tx.error_scoped(
+                        format!("Could not update mute: {e}"),
+                        Some(id),
+                        None,
+                    );
                 }
             }
         }
@@ -3424,9 +4126,11 @@ async fn handle_request(
                     tg.unblock_user(peer_ref).await
                 };
                 if let Err(e) = res {
-                    let _ = ui_tx.send(UiMessage::Error(format!(
-                        "Could not update block status: {e}"
-                    )));
+                    let _ = ui_tx.error_scoped(
+                        format!("Could not update block status: {e}"),
+                        Some(id),
+                        None,
+                    );
                 }
             }
         }
@@ -3436,17 +4140,13 @@ async fn handle_request(
                     let _ = ui_tx.send(UiMessage::Privacy { key, preset });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!(
-                        "Could not read privacy setting: {e}"
-                    )));
+                    let _ = ui_tx.error(format!("Could not read privacy setting: {e}"));
                 }
             }
         }
         Request::SetPrivacy { key, preset } => {
             if let Err(e) = tg.set_privacy(key, preset).await {
-                let _ = ui_tx.send(UiMessage::Error(format!(
-                    "Could not update privacy setting: {e}"
-                )));
+                let _ = ui_tx.error(format!("Could not update privacy setting: {e}"));
             }
         }
         Request::GetParticipants { id } => match peers.get(&id) {
@@ -3461,29 +4161,37 @@ async fn handle_request(
                             let _ = ui_tx.send(UiMessage::MemberSelfId { id: sid });
                         }
                     }
-                    let _ = ui_tx.send(UiMessage::Participants(
-                        rows.into_iter().map(participant_to_bridge).collect(),
-                    ));
+                    let _ = ui_tx.send(UiMessage::Participants {
+                        chat_id: id,
+                        rows: rows.into_iter().map(participant_to_bridge).collect(),
+                    });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load members: {e}")));
+                    let _ = ui_tx.error_scoped(
+                        format!("Could not load members: {e}"),
+                        Some(id),
+                        None,
+                    );
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::KickParticipant { id, user_id } => match peers.get(&id) {
             Some((_, peer_ref)) => match tg.kick_participant(peer_ref, user_id).await {
                 Ok(()) => {
-                    let _ = ui_tx.send(UiMessage::ParticipantKicked { user_id });
+                    let _ = ui_tx.send(UiMessage::ParticipantKicked {
+                        chat_id: id,
+                        user_id,
+                    });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Kick failed: {e}")));
+                    let _ = ui_tx.error_scoped(format!("Kick failed: {e}"), Some(id), None);
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::AdminPromote { id, user_id } | Request::AdminDemote { id, user_id } => {
@@ -3491,9 +4199,13 @@ async fn handle_request(
             let result = match peers.get(&id) {
                 Some((_, peer_ref)) => {
                     if promote {
-                        tg.promote_admin(peer_ref, user_id).await
+                        tg.promote_admin(peer_ref, user_id)
+                            .await
+                            .map_err(anyhow::Error::new)
                     } else {
-                        tg.demote_admin(peer_ref, user_id).await
+                        tg.demote_admin(peer_ref, user_id)
+                            .await
+                            .map_err(anyhow::Error::new)
                     }
                 }
                 None => Err(anyhow::anyhow!("unknown chat")),
@@ -3506,11 +4218,15 @@ async fn handle_request(
                     });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(if promote {
-                        format!("Promote failed: {e}")
-                    } else {
-                        format!("Demote failed: {e}")
-                    }));
+                    let _ = ui_tx.error_scoped(
+                        if promote {
+                            format!("Promote failed: {e}")
+                        } else {
+                            format!("Demote failed: {e}")
+                        },
+                        Some(id),
+                        None,
+                    );
                 }
             }
         }
@@ -3527,15 +4243,15 @@ async fn handle_request(
                     });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(if kick_only {
+                    let _ = ui_tx.error(if kick_only {
                         format!("Remove failed: {e}")
                     } else {
                         format!("Ban failed: {e}")
-                    }));
+                    });
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::GetTopics { id } => match peers.get(&id) {
@@ -3553,7 +4269,7 @@ async fn handle_request(
                 });
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::GetTopicMessages { id, topic_root } => match peers.get(&id) {
@@ -3567,6 +4283,14 @@ async fn handle_request(
                             .iter()
                             .map(|m| msg_row_from_info(m.clone(), id, downloads, peers))
                             .collect();
+                        spawn_custom_emoji_downloads(
+                            tg,
+                            ui_tx,
+                            downloads,
+                            rows.iter().flat_map(|message| {
+                                message.custom_emoji.iter().map(|entity| entity.document_id)
+                            }),
+                        );
                         let _ = ui_tx.send(UiMessage::TopicMessages {
                             id,
                             root: topic_root,
@@ -3574,14 +4298,16 @@ async fn handle_request(
                         });
                     }
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!(
-                            "Could not load topic: {e}"
-                        )));
+                        let _ = ui_tx.error_scoped(
+                            format!("Could not load topic: {e}"),
+                            Some(id),
+                            None,
+                        );
                     }
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::CreateTopic { id, title } => match peers.get(&id) {
@@ -3609,25 +4335,59 @@ async fn handle_request(
                     }
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not create topic: {e}")));
+                    let _ = ui_tx.error_scoped(
+                        format!("Could not create topic: {e}"),
+                        Some(id),
+                        None,
+                    );
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::SendTopicMessage {
             id,
             text,
             topic_root,
+            random_id,
         } => match peers.get(&id) {
             Some((_, peer_ref)) => {
-                if let Err(e) = tg.send_to_topic(peer_ref, &text, topic_root).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                match send_text(
+                    tg,
+                    *peer_ref,
+                    &text,
+                    None,
+                    Some(topic_root),
+                    None,
+                    random_id,
+                )
+                .await
+                {
+                    Ok(msg_id) => {
+                        let date = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs() as i32;
+                        echo_sent(
+                            ui_tx,
+                            id,
+                            msg_id,
+                            text,
+                            date,
+                            Some(topic_root),
+                            Some(topic_root),
+                            Some(random_id),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        let _ = ui_tx.error_scoped(format!("Send failed: {e}"), Some(id), None);
+                    }
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error_scoped("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::LoginPhone { .. }
@@ -3642,19 +4402,20 @@ async fn handle_request(
 /// the result to the UI.
 fn spawn_avatar(
     tg: Arc<Telegram>,
-    ui_tx: mpsc::UnboundedSender<UiMessage>,
+    ui_tx: AccountUiSender,
     downloads: Arc<Downloads>,
     chat_id: i64,
     peer_ref: PeerRef,
 ) {
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .sem
             .clone()
             .acquire_owned()
             .await
             .expect("download semaphore");
-        let dir = cache_dir().join("avatars");
+        let dir = downloads.cache.join("avatars");
         let path = match tg.download_avatar(&peer_ref, &dir).await {
             Ok(p) => p.map(|p| p.to_string_lossy().into_owned()),
             Err(_) => None,
@@ -3667,7 +4428,7 @@ fn spawn_avatar(
 /// records the on-disk path so periodic refreshes keep showing it.
 fn spawn_photo(
     tg: Arc<Telegram>,
-    ui_tx: mpsc::UnboundedSender<UiMessage>,
+    ui_tx: AccountUiSender,
     downloads: Arc<Downloads>,
     chat_id: i64,
     peer_ref: PeerRef,
@@ -3681,14 +4442,15 @@ fn spawn_photo(
     {
         return;
     }
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .sem
             .clone()
             .acquire_owned()
             .await
             .expect("download semaphore");
-        let dir = cache_dir().join("media").join(chat_id.to_string());
+        let dir = downloads.cache.join("media").join(chat_id.to_string());
         let path = match tg.download_photo(&peer_ref, msg_id, &dir).await {
             Ok(Some(p)) => {
                 let p = p.to_string_lossy().into_owned();
@@ -3705,12 +4467,30 @@ fn spawn_photo(
     });
 }
 
+fn is_clipboard_temp_at(cache: &Path, path: &Path) -> bool {
+    path.parent() == Some(cache.join("paste").as_path())
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("paste-"))
+}
+
+fn cleanup_clipboard_temp(cache: &Path, path: &Path) {
+    if is_clipboard_temp_at(cache, path) {
+        if let Err(error) = std::fs::remove_file(path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("could not remove clipboard upload {}: {error}", path.display());
+            }
+        }
+    }
+}
+
 /// Spawns a background media upload + send, reporting progress to the UI
 /// through the shared semaphore (uploads count as transfers like downloads).
 #[allow(clippy::too_many_arguments)]
 fn spawn_upload(
     tg: Arc<Telegram>,
-    ui_tx: mpsc::UnboundedSender<UiMessage>,
+    ui_tx: AccountUiSender,
     downloads: Arc<Downloads>,
     chat_id: i64,
     peer_ref: PeerRef,
@@ -3719,50 +4499,52 @@ fn spawn_upload(
     reply_to: Option<i32>,
     token: u64,
 ) {
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .sem
             .clone()
             .acquire_owned()
             .await
             .expect("download semaphore");
-        // Progress callbacks hop through a std channel drained by a tiny
-        // forwarder task: the upload callback is sync (`FnMut`) and must not
-        // block on the async UI channel.
-        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
-        let forwarder = tokio::spawn({
-            let ui_tx = ui_tx.clone();
-            async move {
-                while let Some(p) = progress_rx.recv().await {
-                    let _ = ui_tx.send(UiMessage::UploadProgress {
-                        chat_id,
-                        token,
-                        progress: p,
-                    });
-                }
-            }
-        });
-        let result = {
-            let progress_tx = progress_tx.clone();
-            tg.send_media(&peer_ref, &path, &caption, reply_to, move |sent, total| {
-                let p = if total > 0 {
+        let progress_ui = ui_tx.clone();
+        let result = tg
+            .send_media(&peer_ref, &path, &caption, reply_to, move |sent, total| {
+                let progress = if total > 0 {
                     sent as f32 / total as f32
                 } else {
                     1.0
                 };
-                let _ = progress_tx.send(p.clamp(0.0, 1.0));
+                let _ = progress_ui.send(UiMessage::UploadProgress {
+                    chat_id,
+                    token,
+                    progress: progress.clamp(0.0, 1.0),
+                });
             })
-            .await
-        };
-        drop(progress_tx);
-        let _ = forwarder.await;
+            .await;
+        cleanup_clipboard_temp(&downloads.cache, &path);
         match result {
-            Ok(_) => {
+            Ok(msg_id) => {
+                let date = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i32;
+                echo_sent(
+                    &ui_tx,
+                    chat_id,
+                    msg_id,
+                    caption,
+                    date,
+                    reply_to,
+                    reply_to,
+                    None,
+                    Some(token),
+                );
                 let _ = ui_tx.send(UiMessage::UploadDone { chat_id, token });
             }
             Err(e) => {
-                let _ = ui_tx.send(UiMessage::UploadDone { chat_id, token });
-                let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                let _ = ui_tx.send(UiMessage::UploadFailed { chat_id, token });
+                let _ = ui_tx.error_scoped(format!("Send failed: {e}"), Some(chat_id), None);
             }
         }
     });
@@ -3771,7 +4553,7 @@ fn spawn_upload(
 /// Spawns a background document download (cached), reporting the on-disk path.
 fn spawn_doc_download(
     tg: Arc<Telegram>,
-    ui_tx: mpsc::UnboundedSender<UiMessage>,
+    ui_tx: AccountUiSender,
     downloads: Arc<Downloads>,
     chat_id: i64,
     peer_ref: PeerRef,
@@ -3787,14 +4569,15 @@ fn spawn_doc_download(
     }
     // User-initiated (a click on the voice/file card): use the fast budget
     // so it never queues behind the startup media backlog.
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .thumb_sem
             .clone()
             .acquire_owned()
             .await
             .expect("download semaphore");
-        let dir = cache_dir().join("media").join(chat_id.to_string());
+        let dir = downloads.cache.join("media").join(chat_id.to_string());
         let path = match tg.download_document(&peer_ref, msg_id, &dir).await {
             Ok(Some(p)) => {
                 let p = p.to_string_lossy().into_owned();
@@ -3822,7 +4605,7 @@ fn spawn_doc_download(
 /// on-disk path through [`UiMessage::StickerPathReady`].
 fn spawn_sticker_download(
     tg: Arc<Telegram>,
-    ui_tx: mpsc::UnboundedSender<UiMessage>,
+    ui_tx: AccountUiSender,
     downloads: Arc<Downloads>,
     chat_id: i64,
     peer_ref: PeerRef,
@@ -3836,14 +4619,15 @@ fn spawn_sticker_download(
     {
         return;
     }
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .sem
             .clone()
             .acquire_owned()
             .await
             .expect("download semaphore");
-        let dir = cache_dir().join("stickers").join(chat_id.to_string());
+        let dir = downloads.cache.join("stickers").join(chat_id.to_string());
         let path = match tg.download_sticker(&peer_ref, msg_id, &dir).await {
             Ok(Some(p)) => {
                 let p = p.to_string_lossy().into_owned();
@@ -3860,11 +4644,101 @@ fn spawn_sticker_download(
     });
 }
 
+/// Returns a non-empty, bounded custom emoji already present in this account's
+/// cache. The document id is the only filename component accepted here.
+fn cached_custom_emoji(dir: &Path, document_id: i64) -> Option<PathBuf> {
+    ["tgs", "webm", "webp"].into_iter().find_map(|extension| {
+        let path = dir.join(format!("{document_id}.{extension}"));
+        std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(|metadata| {
+                metadata.is_file()
+                    && metadata.len() > 0
+                    && metadata.len() <= tg::custom_emoji::CUSTOM_EMOJI_MAX_BYTES
+            })
+            .map(|_| path)
+    })
+}
+
+/// Resolves and downloads custom emoji off the UI thread. Document ids are
+/// deduplicated while queued; failed ids become eligible for a later request.
+fn spawn_custom_emoji_downloads(
+    tg: &Arc<Telegram>,
+    ui_tx: &AccountUiSender,
+    downloads: &Arc<Downloads>,
+    document_ids: impl IntoIterator<Item = i64>,
+) {
+    let mut requested = Vec::new();
+    {
+        let mut cache = downloads.custom_emoji.lock().unwrap();
+        for document_id in document_ids {
+            if cache.contains_key(&document_id) {
+                continue;
+            }
+            cache.insert(document_id, None);
+            requested.push(document_id);
+        }
+    }
+    if requested.is_empty() {
+        return;
+    }
+
+    let task = downloads.clone();
+    let runner = downloads.clone();
+    let tg = tg.clone();
+    let ui_tx = ui_tx.clone();
+    task.spawn(async move {
+        let dir = runner.cache.join("custom-emoji");
+        let mut unresolved = Vec::new();
+        for &document_id in &requested {
+            if let Some(path) = cached_custom_emoji(&dir, document_id) {
+                runner
+                    .custom_emoji
+                    .lock()
+                    .unwrap()
+                    .insert(document_id, Some(path.clone()));
+                let _ = ui_tx.send(UiMessage::CustomEmojiReady { document_id, path });
+            } else {
+                unresolved.push(document_id);
+            }
+        }
+
+        if !unresolved.is_empty() {
+            let _permit = runner
+                .sem
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("download semaphore");
+            if let Ok(documents) = tg.custom_emoji_documents(&unresolved).await {
+                for document in documents {
+                    let document_id = document.document_id();
+                    if let Ok(path) = tg.download_custom_emoji(&document, &dir).await {
+                        runner
+                            .custom_emoji
+                            .lock()
+                            .unwrap()
+                            .insert(document_id, Some(path.clone()));
+                        let _ = ui_tx.send(UiMessage::CustomEmojiReady { document_id, path });
+                    }
+                }
+            }
+        }
+
+        let mut cache = runner.custom_emoji.lock().unwrap();
+        for document_id in requested {
+            if cache.get(&document_id).is_some_and(|path| path.is_none()) {
+                cache.remove(&document_id);
+            }
+        }
+    });
+}
+
 /// Spawns a background picker-thumbnail download by document reference
 /// (cached), reporting the on-disk path via [`UiMessage::StickerThumbReady`].
 fn spawn_thumb_download(
     tg: Arc<Telegram>,
-    ui_tx: mpsc::UnboundedSender<UiMessage>,
+    ui_tx: AccountUiSender,
     downloads: Arc<Downloads>,
     doc_id: i64,
 ) {
@@ -3878,14 +4752,15 @@ fn spawn_thumb_download(
             return;
         }
     };
-    tokio::spawn(async move {
+    let tasks = downloads.clone();
+    tasks.spawn(async move {
         let _permit = downloads
             .thumb_sem
             .clone()
             .acquire_owned()
             .await
             .expect("download semaphore");
-        let dir = cache_dir().join("stickers").join("thumbs");
+        let dir = downloads.cache.join("stickers").join("thumbs");
         let path = match tg
             .download_sticker_doc(doc_id, access_hash, file_reference, &dir)
             .await
@@ -3908,11 +4783,43 @@ fn spawn_thumb_download(
     });
 }
 
-/// Sends a desktop notification for a new message, unless it lands in the
-/// currently open chat (that's visible already). Best-effort: any
-/// notify-rust error is silently ignored.
-pub fn notify_new_message(open_chat: Option<i64>, chat_id: i64, title: &str, preview: &str) {
-    if open_chat == Some(chat_id) {
+/// Sends a desktop notification for a new message unless it is visible in the
+/// active account. Inactive accounts notify regardless of their last open chat.
+/// Best-effort: any notify-rust error is silently ignored.
+pub fn notify_new_message(
+    account: AccountId,
+    chat_id: i64,
+    title: &str,
+    preview: &str,
+    view: Arc<NotificationView>,
+) {
+    notify_new_message_inner(account, chat_id, title, preview, view, None);
+}
+
+fn notify_new_message_guarded(
+    account: AccountId,
+    chat_id: i64,
+    title: &str,
+    preview: &str,
+    view: Arc<NotificationView>,
+    active: Arc<std::sync::atomic::AtomicBool>,
+) {
+    notify_new_message_inner(account, chat_id, title, preview, view, Some(active));
+}
+
+fn notify_new_message_inner(
+    account: AccountId,
+    chat_id: i64,
+    title: &str,
+    preview: &str,
+    view: Arc<NotificationView>,
+    active: Option<Arc<std::sync::atomic::AtomicBool>>,
+) {
+    if view.visible(account, chat_id)
+        || active.as_ref().is_some_and(|active| {
+            !active.load(std::sync::atomic::Ordering::SeqCst)
+        })
+    {
         return;
     }
     // Run the (blocking, D-Bus-backed) notify-rust call on its own OS thread.
@@ -3930,9 +4837,14 @@ pub fn notify_new_message(open_chat: Option<i64>, chat_id: i64, title: &str, pre
     // runtime on, so the notification is display-only work that can never panic
     // or block the network loop. Notifications are rare, so a throwaway thread
     // per notification is acceptable.
-    let title = title.to_owned();
+    let title = format!("{}: {}", view.label(account), title);
     let preview = preview.to_owned();
     std::thread::spawn(move || {
+        if active.is_some_and(|active| {
+            !active.load(std::sync::atomic::Ordering::SeqCst)
+        }) {
+            return;
+        }
         let _ = notify_rust::Notification::new()
             .summary(&title)
             .body(&preview)
@@ -3947,6 +4859,27 @@ pub type UnboundedSender<T> = mpsc::UnboundedSender<T>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sent_message_id_uses_the_request_random_id() {
+        let updates = tl::enums::Updates::Updates(tl::types::Updates {
+            updates: vec![
+                tl::enums::Update::MessageId(tl::types::UpdateMessageId {
+                    random_id: 8,
+                    id: 99,
+                }),
+                tl::enums::Update::MessageId(tl::types::UpdateMessageId {
+                    random_id: 7,
+                    id: 42,
+                }),
+            ],
+            users: vec![],
+            chats: vec![],
+            date: 0,
+            seq: 0,
+        });
+        assert_eq!(sent_message_id(updates, 7), Some(42));
+    }
 
     #[test]
     fn legacy_data_dir_migrates_once() {
@@ -4024,14 +4957,76 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
+            let account = AccountId::parse("1").unwrap();
+            let view = Arc::new(NotificationView::default());
+            view.set_active(Some(account));
+            view.set_open_chat(Some(1));
             // A notification for a chat that is NOT the open one is the real trigger.
-            notify_new_message(Some(1), 2, "Sender", "New message");
+            notify_new_message(account, 2, "Sender", "New message", view);
         });
 
         // Still alive => we did not panic inside the runtime. Restore the env.
         if let Some(v) = saved {
             std::env::set_var("DBUS_SESSION_BUS_ADDRESS", v);
         }
+    }
+
+    #[test]
+    fn notification_view_tracks_labels_and_account_visibility() {
+        let first = AccountId::parse("1").unwrap();
+        let second = AccountId::parse("2").unwrap();
+        let view = NotificationView::default();
+        assert_eq!(view.label(first), "Account 1");
+        view.set_label(first, "");
+        assert_eq!(view.label(first), "Account 1");
+        view.set_label(first, "Work");
+        assert_eq!(view.label(first), "Work");
+
+        view.set_open_chat(Some(42));
+        view.set_active(Some(second));
+        assert!(!view.visible(first, 42), "inactive accounts still notify");
+        view.set_active(Some(first));
+        assert!(view.visible(first, 42));
+        assert!(!view.visible(first, 43), "other active chats notify");
+    }
+
+    #[test]
+    fn clipboard_cleanup_only_matches_generated_paste_files() {
+        let cache = Path::new("/account/cache");
+        assert!(is_clipboard_temp_at(
+            cache,
+            Path::new("/account/cache/paste/paste-1-2-3.png")
+        ));
+        assert!(!is_clipboard_temp_at(cache, Path::new("/home/user/picture.png")));
+        assert!(!is_clipboard_temp_at(
+            cache,
+            Path::new("/account/cache/paste/user-picked.png")
+        ));
+        assert!(!is_clipboard_temp_at(
+            cache,
+            Path::new("/account/cache/paste/nested/paste-1.png")
+        ));
+    }
+
+    #[test]
+    fn clipboard_cleanup_does_not_cross_accounts() {
+        let root = std::env::temp_dir().join(format!(
+            "telegram-rs-clipboard-test-{}",
+            std::process::id()
+        ));
+        let first = root.join("1");
+        let second = root.join("2");
+        let first_file = first.join("paste/paste-1.png");
+        let second_file = second.join("paste/paste-1.png");
+        std::fs::create_dir_all(first_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(second_file.parent().unwrap()).unwrap();
+        std::fs::write(&first_file, b"").unwrap();
+        std::fs::write(&second_file, b"").unwrap();
+
+        cleanup_clipboard_temp(&first, &first_file);
+        assert!(!first_file.exists());
+        assert!(second_file.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -4047,6 +5042,53 @@ mod tests {
         assert!(
             rodio::Decoder::new(std::io::BufReader::new(file)).is_ok(),
             "rodio must decode the generated demo voice note"
+        );
+    }
+
+    #[test]
+    fn history_signature_detects_same_length_and_non_text_changes() {
+        let message = tg::model::MessageInfo {
+            id: 7,
+            text: "first".into(),
+            code: vec![],
+            custom_emoji: vec![],
+            date: 1,
+            out: false,
+            media: None,
+            reactions: vec![],
+            reply_to: None,
+            reply_to_top: None,
+            forwarded: None,
+            sender_name: None,
+            sender_id: None,
+            pinned: false,
+        };
+        let mut edited = message.clone();
+        edited.text = "other".into();
+        assert_ne!(
+            messages_signature(&[message.clone()]),
+            messages_signature(&[edited])
+        );
+
+        let mut reacted = message.clone();
+        reacted.reactions.push(tg::model::ReactionInfo {
+            emoji: "👍".into(),
+            count: 1,
+            mine: false,
+        });
+        assert_ne!(
+            messages_signature(&[message.clone()]),
+            messages_signature(&[reacted])
+        );
+
+        let mut media = message.clone();
+        media.media = Some(tg::model::MediaKind::Photo {
+            width: 640,
+            height: 480,
+        });
+        assert_ne!(
+            messages_signature(&[message]),
+            messages_signature(&[media])
         );
     }
 
@@ -4095,7 +5137,12 @@ mod tests {
 
     #[test]
     fn ensure_demo_stickers_generates_two_packs_of_pngs() {
-        let sets = ensure_demo_stickers();
+        let cache = std::env::temp_dir().join(format!(
+            "telegram-rs-stickers-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache);
+        let sets = ensure_demo_stickers(&cache);
         assert_eq!(sets.len(), 2);
         for set in &sets {
             assert!(!set.title.is_empty());
@@ -4107,6 +5154,7 @@ mod tests {
                 assert_ne!(d.doc_id, 0);
             }
         }
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     #[test]

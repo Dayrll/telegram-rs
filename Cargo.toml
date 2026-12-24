@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["tg", "app-iced"]
+members = ["tg", "app-iced", "notifyd"]
 
 [workspace.package]
 version = "0.12.0"
@@ -10,7 +10,7 @@ license = "MIT"
 [workspace.dependencies]
 tiny-skia = "0.11"
 mimalloc = "0.1"
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "x11", "wayland", "image-without-codecs", "tokio"] }
+iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "x11", "wayland", "image-without-codecs", "tokio"] }
 
 [profile.release]
 opt-level = "z"
@@ -19,7 +19,8 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# core2 0.4.0 (required by glass_pumpkin/grammers-crypto) is yanked on
-# crates.io; we provide it from a local, non-yanked archive.
 [patch.crates-io]
-core2 = { path = "vendor/core2-0.4.0" }
+# Static Windows/macOS builds and portable paths need the fixes in this fork.
+rlottie = { git = "https://github.com/Dayrll/rlottie-rs", rev = "21ffcb2613f44198f8b6683390591c9f5a2dd0f3" }
+rlottie-sys = { git = "https://github.com/Dayrll/rlottie-rs", rev = "21ffcb2613f44198f8b6683390591c9f5a2dd0f3" }
+

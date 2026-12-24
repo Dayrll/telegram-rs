@@ -49,6 +49,15 @@ pub const SETS: &[(&str, &str)] = &[
 /// the text engine's fallback chain resolves emoji codepoints to the ugly
 /// monochrome outlines of the default sans-serif font (DejaVu).
 pub fn emoji_ranges(s: &str) -> Vec<std::ops::Range<usize>> {
+    if !s.chars().any(|c| {
+        is_emoji_char(c)
+            || matches!(
+                c,
+                '0'..='9' | '#' | '*' | '\u{00A9}' | '\u{00AE}' | '\u{2122}'
+            )
+    }) {
+        return Vec::new();
+    }
     let chars: Vec<(usize, char)> = s.char_indices().collect();
     let mut ranges = Vec::new();
     let mut i = 0;

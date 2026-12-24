@@ -6,6 +6,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Added a persistent multi-account registry with independent runtimes, event
+  routing, sessions, media caches, QR login, clipboard uploads, drafts and UI
+  preferences for every account, plus account switching and labelled background
+  notifications. Existing single-account files and `legacy` encrypted sessions
+  migrate to a cryptographically random account id without logging out.
+
+### Changed
+- Upgraded Grammers to the maintained Codeberg repository at Telegram schema
+  layer 237, including the new session trait, update stream, and sticker model.
+
+### Fixed
+- Scoped live events, searches, errors, drafts, uploads, reactions and read
+  receipts to their account, chat and request; preserved pending sends across
+  history refreshes and made topic views consistent.
+- Made cache clearing and logout wait for background work, prevented stale QR
+  login completions, retained cached avatars, and stopped dropping updates
+  during startup.
+- Corrected message virtualization, tray Open/Quit wakeups, scroll metrics,
+  media staging, request ID generation, session/keyring concurrency and atomic
+  file durability.
+
+### Security
+- Encrypted Telegram session files with account-bound XChaCha20-Poly1305 keys
+  in the OS keyring, migrated legacy plaintext sessions, and made session and
+  media writes atomic with owner-only file and directory permissions.
+- Streamed downloads through private temporary files with Telegram's 4 GiB
+  size cap, rejecting empty or oversized payloads and removing partial files.
+- Clipboard image uploads now delete only their own private temporary files;
+  logout stops updates and background transfers before purging the current
+  session and downloaded account media, including after server revocation errors.
+- Pinned every GitHub Action to an immutable commit, pinned and SHA-256
+  verified `appimagetool`, built release artifacts from the exact release tag,
+  and attached per-platform SHA-256 checksums.
+
 ## [v0.12.0] - 2026-09-10
 
 ### Added

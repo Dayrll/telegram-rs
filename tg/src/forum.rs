@@ -30,7 +30,7 @@
 //!   (`Update::NewMessage(MessageService {action: TopicCreate, …})`), whose
 //!   id is the new topic id (see [`Telegram::create_topic`]).
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use grammers_client::tl;
 use grammers_session::types::PeerRef;
 
@@ -40,14 +40,13 @@ use super::model::TopicInfo;
 /// How many topics one listing page asks for (a forum rarely has more).
 const TOPICS_LIMIT: i32 = 100;
 
-/// Fresh `random_id` for idempotent send/create calls (second clock in the
-/// high bits, sub-second nanos in the low ones — collision-free enough for
-/// a desktop client).
-fn random_id() -> i64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    ((now.as_secs() as i64) << 20) ^ (now.subsec_nanos() as i64)
+/// Fresh cryptographic `random_id` for idempotent send/create calls.
+fn random_id() -> std::io::Result<i64> {
+    use chacha20poly1305::aead::Generate;
+
+    <[u8; 8]>::try_generate()
+        .map(i64::from_le_bytes)
+        .map_err(std::io::Error::other)
 }
 
 impl Telegram {
@@ -57,17 +56,22 @@ impl Telegram {
     /// `bot_forum_can_manage_topics` on the bot's `User` — such peers are not
     /// `Channel`s, so `GetChannels` returns an empty list for them).
     pub async fn is_forum(&self, channel: &PeerRef) -> Result<bool> {
-        let res = self
+        let is_user = channel.id.kind() == grammers_session::types::PeerKind::User;
+        let channel_forum = match self
             .client()
             .invoke(&tl::functions::channels::GetChannels {
                 id: vec![(*channel).into()],
             })
             .await
-            .context("fetching channel")?;
-        if res.chats().into_iter().any(|c| match c {
-            tl::enums::Chat::Channel(ch) => ch.forum,
-            _ => false,
-        }) {
+        {
+            Ok(res) => res.chats().into_iter().any(|c| match c {
+                tl::enums::Chat::Channel(ch) => ch.forum,
+                _ => false,
+            }),
+            Err(_) if is_user => false,
+            Err(error) => return Err(error).context("fetching channel"),
+        };
+        if channel_forum {
             return Ok(true);
         }
         if let grammers_client::peer::Peer::User(u) = self
@@ -91,6 +95,8 @@ impl Telegram {
             .invoke(&tl::functions::messages::GetForumTopics {
                 peer: (*channel).into(),
                 q: None,
+                closed: None,
+                icon_emoji_id: None,
                 offset_date: 0,
                 offset_id: 0,
                 offset_topic: 0,
@@ -132,7 +138,7 @@ impl Telegram {
                 title: title.to_string(),
                 icon_color: None,
                 icon_emoji_id: None,
-                random_id: random_id(),
+                random_id: random_id()?,
                 send_as: None,
             })
             .await
@@ -180,6 +186,7 @@ impl Telegram {
                 clear_draft: false,
                 noforwards: false,
                 update_stickersets_order: false,
+                rich_message: None,
                 invert_media: false,
                 allow_paid_floodskip: false,
                 peer: (*channel).into(),
@@ -191,12 +198,14 @@ impl Telegram {
                         quote_text: None,
                         quote_entities: None,
                         quote_offset: None,
+                        quote_rich: None,
+                        poll_option: None,
                         monoforum_peer_id: None,
                         todo_item_id: None,
                     },
                 )),
                 message: text.to_string(),
-                random_id: random_id(),
+                random_id: random_id()?,
                 reply_markup: None,
                 entities: None,
                 schedule_date: None,
