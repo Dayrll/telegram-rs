@@ -663,19 +663,16 @@ impl Telegram {
             )
         };
         for size in ["s", ""] {
-            let staging = dir.join(format!("{doc_id}.download"));
-            if !download_to_file(&self.client, &RawPhoto(location_for(size)), &staging).await? {
+            let staging = AtomicFile::new(&dir.join(format!("{doc_id}.download")))?;
+            if !download_to_file(&self.client, &RawPhoto(location_for(size)), staging.path())
+                .await?
+            {
                 continue;
             }
             let mut bytes = Vec::with_capacity(12);
-            if let Err(error) = std::fs::File::open(&staging)
-                .and_then(|file| file.take(12).read_to_end(&mut bytes))
-            {
-                let _ = std::fs::remove_file(&staging);
-                return Err(error.into());
-            }
+            std::fs::File::open(staging.path())
+                .and_then(|file| file.take(12).read_to_end(&mut bytes))?;
             if !Self::decodable_image(&bytes) {
-                std::fs::remove_file(&staging)?;
                 continue;
             }
             let ext = if bytes.starts_with(b"\xff\xd8") {
@@ -684,10 +681,7 @@ impl Telegram {
                 "webp"
             };
             let cached = dir.join(format!("{doc_id}.{ext}"));
-            if let Err(error) = std::fs::rename(&staging, &cached) {
-                let _ = std::fs::remove_file(&staging);
-                return Err(error.into());
-            }
+            staging.commit_to(&cached)?;
             return Ok(Some(cached));
         }
         Ok(None)

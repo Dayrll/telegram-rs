@@ -106,6 +106,14 @@ impl AtomicFile {
         self.committed = true;
         Ok(())
     }
+
+    /// Commits to a different path after the final name becomes known.
+    pub fn commit_to(mut self, destination: &Path) -> io::Result<()> {
+        self.file.sync_all()?;
+        fs::rename(&self.temp_path, destination)?;
+        self.committed = true;
+        Ok(())
+    }
 }
 
 impl Drop for AtomicFile {
