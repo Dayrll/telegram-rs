@@ -1011,22 +1011,18 @@ fn login_back(state: &mut State) {
     }
 }
 
-/// Plain counter of `view()` invocations (== redraws the runtime started).
-/// The runtime redraws once per `RedrawRequested`, so this tracks the ACTUAL
-/// frame-presentation rate, as opposed to the scroll-event cadence the FPS
-/// badge averages. Exposed to `state` for the `--perf` log.
-static RENDERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Plain counter of `view()` invocations. A view build is not proof that the
+/// compositor presented a frame, so diagnostics name this metric "views".
+static VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Bump + read the redraw counter (see [`RENDERED`]).
+/// Takes the pending view count for the cadence log.
 pub fn rendered_since() -> u64 {
     use std::sync::atomic::Ordering;
-    RENDERED.swap(0, Ordering::SeqCst)
+    VIEWS.swap(0, Ordering::SeqCst)
 }
 
-/// Rolling frames-per-second measured from ACTUAL `view()` calls (== presents
-/// the runtime performed), so the `--perf` badge shows the real display rate —
-/// not the scroll-event cadence, which over-states it during floods.
-pub fn rendered_per_second() -> f32 {
+/// Rolling view-build rate, sampled exactly once for each visible badge.
+pub fn view_per_second() -> f32 {
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -1051,9 +1047,7 @@ pub fn rendered_per_second() -> f32 {
 
 fn view(state: &State) -> Element<'_> {
     use std::sync::atomic::Ordering;
-    RENDERED.fetch_add(1, Ordering::SeqCst);
-    // Entry into the redraw path: bump the display-fps rolling window.
-    let _ = rendered_per_second();
+    VIEWS.fetch_add(1, Ordering::SeqCst);
     // NOTE: the viewer is NOT a top-level view swap — on GL/NVIDIA, swapping
     // the whole window content for a full-screen image and back stalls
     // surface presentation (last frame stays on screen). It renders as an
@@ -2393,7 +2387,7 @@ fn conversation_pane(state: &State) -> Element<'_> {
         avatar_path,
         state.typing,
         if state.perf_show {
-            Some(format!("{} FPS", rendered_per_second().round()))
+            Some(format!("{} view/s", view_per_second().round()))
         } else {
             None
         },
@@ -3192,7 +3186,7 @@ fn centered_over<'a>(card: impl Into<Element<'a>>) -> Element<'a> {
         .into()
 }
 
-/// Chat header: back, avatar, name + status, search/info icons (+ FPS badge).
+/// Chat header: back, avatar, name + status, search/info icons (+ view-rate badge).
 fn chat_header(
     title: &str,
     avatar_path: Option<&str>,
@@ -5331,7 +5325,7 @@ fn voice_slider_style(
 
 /// Subscription: forwards network `UiMessage`s to the application, plus
 /// keyboard shortcuts (Escape closes the context menu / cancels editing).
-/// With `--perf`, a 500 ms tick samples the frame cadence for the FPS overlay.
+/// With `--perf`, a 500 ms tick samples the cadence for the view-rate overlay.
 fn subscription(state: &State) -> iced::Subscription<Message> {
     let net = network::network_subscription();
     let keys = iced::keyboard::listen().filter_map(|event| match event {
