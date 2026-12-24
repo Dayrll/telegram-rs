@@ -17,7 +17,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{interval, timeout, MissedTickBehavior};
+use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
 use crate::protocol::{read_frame, write_frame, Frame};
 
@@ -29,6 +29,9 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
 const IPC_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(45);
 const NOTIFY_QUEUE: usize = 64;
+const MUTE_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
 
 pub fn data_dir() -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("TG_DATA_DIR") {
@@ -113,23 +116,24 @@ impl Account {
 
 fn discover_accounts_in(data_root: &Path) -> io::Result<Vec<Account>> {
     let root = data_root.join("accounts");
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
+    let registry = match fs::read_to_string(root.join("registry")) {
+        Ok(registry) => registry,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
+    let mut seen = HashSet::new();
     let mut accounts = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+    for line in registry.lines() {
+        let id = line.trim();
+        let Some(number) = id.parse::<u64>().ok().filter(|id| *id != 0) else {
             continue;
         };
-        if id.parse::<u64>().ok().filter(|id| *id != 0).is_none() {
+        if !seen.insert(number) {
             continue;
         }
-        let directory = entry.path();
+        let directory = root.join(id);
         if directory.is_dir() && directory.join("session.bin").is_file() {
-            accounts.push(Account { id, directory });
+            accounts.push(Account { id: id.to_owned(), directory });
         }
     }
     accounts.sort_by(|a, b| {
@@ -220,6 +224,19 @@ async fn muted_chats(tg: &Telegram) -> anyhow::Result<HashSet<PeerId>> {
     Ok(muted)
 }
 
+async fn load_muted_chats(tg: &Telegram) -> anyhow::Result<HashSet<PeerId>> {
+    timeout(NETWORK_TIMEOUT, muted_chats(tg))
+        .await
+        .context("timed out loading muted chats")?
+}
+
+fn is_mute_update(update: &Update) -> bool {
+    matches!(
+        update.raw(),
+        grammers_client::tl::enums::Update::NotifySettings(_)
+    )
+}
+
 async fn account_updates(
     tg: &mut Telegram,
     account: &Account,
@@ -243,9 +260,7 @@ async fn account_updates(
         .into_iter()
         .map(|dialog| (dialog.id, dialog.title))
         .collect();
-    let muted = timeout(NETWORK_TIMEOUT, muted_chats(tg))
-        .await
-        .context("timed out loading muted chats")??;
+    let mut muted = load_muted_chats(tg).await?;
 
     let updates_rx = tg.take_updates();
     let mut updates = timeout(
@@ -261,63 +276,129 @@ async fn account_updates(
     let mut save = interval(SAVE_EVERY);
     save.set_missed_tick_behavior(MissedTickBehavior::Delay);
     save.tick().await;
-    loop {
-        tokio::select! {
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    break;
+    let mut mute_refresh = interval(MUTE_REFRESH_EVERY);
+    mute_refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    mute_refresh.tick().await;
+    let result = async {
+        loop {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        break;
+                    }
                 }
-            }
-            _ = save.tick() => {
-                tg::session::save_secure(tg.session(), &account.session(), &account.id)
-                    .with_context(|| format!("saving session for account {}", account.id))?;
-            }
-            update = updates.next() => {
-                let message = match update {
-                    Some(Ok(Update::NewMessage(message))) => message,
-                    Some(Ok(_)) | Some(Err(_)) => continue,
-                    None => break,
-                };
-                let peer_id = message.peer_id();
-                if should_notify(
-                    message.outgoing(),
-                    muted.contains(&peer_id),
-                    notifications_enabled(&account.notifications()),
-                ) {
-                    let chat_title = titles.get(&peer_id).map(String::as_str)
-                        .or_else(|| message.peer().and_then(|peer| peer.name()))
-                        .unwrap_or("Message");
-                    let title = bounded_text(
-                        &notification_title(chat_title, identity.as_deref(), &account.id),
-                        180,
-                    );
-                    let job = NotificationJob {
-                        title,
-                        body: bounded_text(message.text(), 300),
+                _ = save.tick() => {
+                    updates.sync_update_state().await.map_err(|error| {
+                        anyhow::anyhow!("synchronizing update state: {error}")
+                    })?;
+                    tg::session::save_secure(tg.session(), &account.session(), &account.id)
+                        .with_context(|| format!("saving session for account {}", account.id))?;
+                }
+                _ = mute_refresh.tick() => {
+                    muted = load_muted_chats(tg).await?;
+                }
+                update = updates.next() => {
+                    let update = match update {
+                        Ok(update) => update,
+                        Err(error) => return Err(error).context("receiving account updates"),
                     };
-                    // A slow/absent notification service must never accumulate
-                    // unbounded work or stall MTProto updates.
-                    let _ = notifications.try_send(job);
+                    if is_mute_update(&update) {
+                        muted = load_muted_chats(tg).await?;
+                    }
+                    let Update::NewMessage(message) = update else {
+                        continue;
+                    };
+                    let peer_id = message.peer_id();
+                    if should_notify(
+                        message.outgoing(),
+                        muted.contains(&peer_id),
+                        notifications_enabled(&account.notifications()),
+                    ) {
+                        let chat_title = titles.get(&peer_id).map(String::as_str)
+                            .or_else(|| message.peer().and_then(|peer| peer.name()))
+                            .unwrap_or("Message");
+                        let title = bounded_text(
+                            &notification_title(chat_title, identity.as_deref(), &account.id),
+                            180,
+                        );
+                        let job = NotificationJob {
+                            title,
+                            body: bounded_text(message.text(), 300),
+                        };
+                        // A slow/absent notification service must never accumulate
+                        // unbounded work or stall MTProto updates.
+                        let _ = notifications.try_send(job);
+                    }
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
+    .await;
+
+    // Persist update state before the final session save even on an error, or
+    // reconnect would repeat catch-up events. Never save if synchronization
+    // failed, since that could commit a stale update position.
+    let saved = match updates.sync_update_state().await {
+        Ok(()) => tg::session::save_secure(tg.session(), &account.session(), &account.id)
+            .with_context(|| format!("saving final session for account {}", account.id)),
+        Err(error) => Err(anyhow::anyhow!("synchronizing final update state: {error}")),
+    };
+    result?;
+    saved
+}
+
+async fn wait_for_retry(stop: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+    if *stop.borrow() {
+        return false;
+    }
+    tokio::select! {
+        _ = sleep(delay) => true,
+        changed = stop.changed() => changed.is_ok() && !*stop.borrow(),
+    }
+}
+
+fn next_retry(delay: Duration) -> Duration {
+    (delay * 2).min(RETRY_MAX)
 }
 
 async fn run_account(
     account: Account,
     api_id: i32,
     notifications: SyncSender<NotificationJob>,
-    stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     // The GUI and daemon use the same lock. It is held before touching session
-    // bytes and released only after the runner has stopped.
-    let lock = match FileLock::acquire(&account.directory.join(ACCOUNT_LOCK_FILE)) {
+    // bytes and retained across reconnect backoff until the runner has stopped.
+    let _lock = match FileLock::acquire(&account.directory.join(ACCOUNT_LOCK_FILE)) {
         Ok(lock) => lock,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
         Err(error) => return Err(error).context("locking account"),
     };
+    let mut retry = RETRY_MIN;
+    loop {
+        if *stop.borrow() {
+            return Ok(());
+        }
+        match run_account_once(&account, api_id, &notifications, stop.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                eprintln!("account {} worker failed: {error:#}", account.id);
+                if !wait_for_retry(&mut stop, retry).await {
+                    return Ok(());
+                }
+                retry = next_retry(retry);
+            }
+        }
+    }
+}
+
+async fn run_account_once(
+    account: &Account,
+    api_id: i32,
+    notifications: &SyncSender<NotificationJob>,
+    stop: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
     let Some(session) = tg::session::load_secure(&account.session(), &account.id)
         .with_context(|| format!("loading session for account {}", account.id))?
     else {
@@ -335,15 +416,11 @@ async fn run_account(
         {
             return Ok(());
         }
-        account_updates(&mut tg, &account, &notifications, stop).await
+        account_updates(tg, account, notifications, stop).await
     }
     .await;
 
-    if let Err(error) = tg::session::save_secure(tg.session(), &account.session(), &account.id) {
-        eprintln!("account {}: session save failed: {error}", account.id);
-    }
     tg.shutdown().await;
-    drop(lock);
     result
 }
 
@@ -562,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_only_returns_numeric_accounts_with_sessions() {
+    fn discovery_only_returns_registered_accounts_with_sessions() {
         let root = std::env::temp_dir().join(format!(
             "telegram-rs-notifyd-discovery-{}-{:?}",
             std::process::id(),
@@ -573,8 +650,10 @@ mod tests {
         fs::create_dir_all(accounts.join("10")).unwrap();
         fs::create_dir_all(accounts.join("not-an-account")).unwrap();
         fs::create_dir_all(accounts.join("3")).unwrap();
+        fs::write(accounts.join("registry"), b"2\n10\n2\ninvalid\n").unwrap();
         fs::write(accounts.join("2/session.bin"), b"session").unwrap();
         fs::write(accounts.join("10/session.bin"), b"session").unwrap();
+        fs::write(accounts.join("3/session.bin"), b"removed").unwrap();
         fs::write(accounts.join("not-an-account/session.bin"), b"session").unwrap();
         let found = discover_accounts_in(&root).unwrap();
         assert_eq!(
@@ -582,5 +661,25 @@ mod tests {
             vec!["2".to_string(), "10".to_string()]
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retry_backoff_is_bounded() {
+        assert_eq!(next_retry(RETRY_MIN), Duration::from_secs(2));
+        assert_eq!(next_retry(Duration::from_secs(16)), RETRY_MAX);
+        assert_eq!(next_retry(RETRY_MAX), RETRY_MAX);
+    }
+
+    #[tokio::test]
+    async fn retry_backoff_wakes_on_stop() {
+        let (stop, mut stopped) = watch::channel(false);
+        let waiting = tokio::spawn(async move {
+            wait_for_retry(&mut stopped, Duration::from_secs(60)).await
+        });
+        stop.send(true).unwrap();
+        assert!(!waiting.await.unwrap());
+
+        let (_stop, mut stopped) = watch::channel(true);
+        assert!(!wait_for_retry(&mut stopped, Duration::ZERO).await);
     }
 }

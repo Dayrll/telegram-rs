@@ -500,20 +500,25 @@ mod tests {
 
     #[test]
     fn only_current_view_animations_request_redraws() {
-        let mut state = State::default();
+        let (jobs, _receiver) = mpsc::sync_channel(1);
+        let manager = Manager {
+            state: Arc::new(Mutex::new(State::default())),
+            jobs,
+        };
         let visible = PathBuf::from("visible.tgs");
         let off_screen = PathBuf::from("off-screen.tgs");
-        state.finish(off_screen.clone(), Some(test_animation(FRAME_BYTES)));
-        state.pending.insert(visible.clone());
-        assert!(!state.has_animations());
+        lock(&manager.state).finish(
+            off_screen.clone(),
+            Some(test_animation(FRAME_BYTES)),
+        );
+        assert!(!lock(&manager.state).has_animations());
 
-        state.visible.insert(off_screen);
-        assert!(state.has_animations());
-        state.visible.clear();
-        state.visible.insert(visible.clone());
-        assert!(state.has_animations());
-        state.visible.clear();
-        assert!(!state.has_animations());
+        assert!(manager.frame(&visible).is_none());
+        assert!(lock(&manager.state).has_animations());
+        lock(&manager.state).visible.clear();
+        assert!(!lock(&manager.state).has_animations());
+        lock(&manager.state).visible.insert(off_screen);
+        assert!(lock(&manager.state).has_animations());
     }
 
     fn test_animation(bytes: usize) -> DecodedAnimation {
