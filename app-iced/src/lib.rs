@@ -651,6 +651,8 @@ pub enum Message {
     PerfTick,
     /// Continuous-redraw tick (see `--continuous`): only asks for a redraw.
     PerfTickC,
+    /// Polls tray actions even while no window or network events are arriving.
+    TrayTick,
     // -----------------------------------------------------------------
     // Forum topics (chips bar of forum supergroups)
     // -----------------------------------------------------------------
@@ -699,6 +701,20 @@ fn boot() -> (State, Task<Message>) {
 
 fn update(state: &mut State, msg: Message) -> Task<Message> {
     match msg {
+        Message::TrayTick => {
+            if app.tray_actions.quit.swap(false, Ordering::SeqCst) {
+                return iced::exit();
+            }
+            if app.tray_actions.open.swap(false, Ordering::SeqCst) {
+                return iced::window::latest().and_then(|id| {
+                    Task::batch([
+                        iced::window::set_mode(id, iced::window::Mode::Windowed),
+                        iced::window::gain_focus(id),
+                    ])
+                });
+            }
+            return Task::none();
+        }
         Message::Ui(ui) => {
             // Once the dialog list arrives: re-open the last-used chat when
             // one was persisted, else fall back to "open the first chat".
@@ -952,13 +968,6 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
         if let Some(y) = state.take_scroll_target() {
             return scroll_to::<Message>(MSG_LIST_ID, AbsoluteOffset { x: 0.0, y });
         }
-    }
-    // Tray: consume the open/quit requests from the tray thread.
-    if state.tray_actions.open.swap(false, Ordering::SeqCst) {
-        // Save the window to show (dealt with by the shell; unsaved is fine).
-    }
-    if state.tray_actions.quit.swap(false, Ordering::SeqCst) {
-        std::process::exit(0);
     }
     if state.scroll_to_bottom {
         state.scroll_to_bottom = false;
@@ -5354,6 +5363,8 @@ fn subscription(state: &State) -> iced::Subscription<Message> {
     } else {
         iced::Subscription::none()
     };
+    let tray_tick = iced::time::every(std::time::Duration::from_millis(100))
+        .map(|_| Message::TrayTick);
     let voice_tick = if state.playing_voice.is_some() {
         iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::VoiceTick)
     } else {
