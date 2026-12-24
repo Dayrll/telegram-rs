@@ -1556,7 +1556,7 @@ fn settings_layer<'a>(state: &'a State) -> Element<'a> {
 /// One tab header of the settings panel (selected one highlighted).
 fn settings_tab_header<'a>(label: &'a str, tab: state::SettingsTab, active: bool) -> Element<'a> {
     button(text(label).size(theme::font::TIMESTAMP).color(if active {
-        Color::WHITE
+        rgb(theme::ACCENT())
     } else {
         rgb(theme::TEXT_SECONDARY())
     }))
@@ -1631,7 +1631,7 @@ fn settings_panel(state: &State) -> Element<'_> {
         row![
             text("Settings")
                 .size(theme::font::NAME)
-                .color(Color::WHITE)
+                .color(rgb(theme::TEXT_PRIMARY()))
                 .font(iced::Font {
                     weight: iced::font::Weight::Bold,
                     ..iced::Font::DEFAULT
@@ -1668,7 +1668,7 @@ fn settings_profile_tab(state: &State) -> Element<'_> {
             container(
                 text(p.name.clone())
                     .size(theme::font::NAME)
-                    .color(Color::WHITE)
+                    .color(rgb(theme::TEXT_PRIMARY()))
                     .font(iced::Font {
                         weight: iced::font::Weight::Bold,
                         ..iced::Font::DEFAULT
@@ -1970,7 +1970,7 @@ fn settings_sessions_tab(state: &State) -> Element<'_> {
                 column![
                     text(s.device.clone())
                         .size(theme::font::TIMESTAMP)
-                        .color(Color::WHITE),
+                        .color(rgb(theme::TEXT_PRIMARY())),
                     text(format!("{} · {}", s.platform, s.country))
                         .size(theme::font::BADGE)
                         .color(rgb(theme::TEXT_SECONDARY())),
