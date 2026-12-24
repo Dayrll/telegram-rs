@@ -10,7 +10,7 @@ license = "MIT"
 [workspace.dependencies]
 tiny-skia = "0.11"
 mimalloc = "0.1"
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "x11", "wayland", "image-without-codecs", "tokio"] }
+iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "x11", "wayland", "image-without-codecs", "tokio"] }
 
 [profile.release]
 opt-level = "z"
@@ -21,5 +21,5 @@ strip = true
 
 [patch.crates-io]
 # Static Windows builds need LOT_BUILD; macOS links libc++, not libstdc++.
-rlottie-sys = { git = "https://github.com/Dayrll/rlottie-rs", rev = "7d63a896cf046e14a70b85b16ac25beaf060bdda" }
+rlottie-sys = { git = "https://github.com/Dayrll/rlottie-rs", rev = "38d36b111e7ad4e115cb9ad917c48d2f773bad0d" }
 
