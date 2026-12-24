@@ -1659,17 +1659,21 @@ pub fn media_kind_of_document(doc: &grammers_client::media::Document) -> Option<
         _ => return Some(MediaKind::Document { name, size }),
     };
     use grammers_client::tl::enums::DocumentAttribute as Attr;
+    // Attribute order is not semantic: classify stickers and GIFs ahead of
+    // their companion video/animated attributes regardless of wire order.
+    if let Some(s) = attributes.iter().find_map(|attr| match attr {
+        Attr::Sticker(s) => Some(s),
+        _ => None,
+    }) {
+        return Some(MediaKind::Sticker {
+            name,
+            size,
+            alt: s.alt.clone(),
+        });
+    }
     for attr in &attributes {
         match attr {
-            // Sticker check MUST come first: animated stickers carry both a
-            // sticker and an Animated attribute, and they stay stickers.
-            Attr::Sticker(s) => {
-                return Some(MediaKind::Sticker {
-                    name,
-                    size,
-                    alt: s.alt.clone(),
-                })
-            }
+            Attr::Animated => return Some(MediaKind::Gif { name, size }),
             Attr::Video(v) => {
                 return Some(MediaKind::Video {
                     name,
@@ -1677,7 +1681,6 @@ pub fn media_kind_of_document(doc: &grammers_client::media::Document) -> Option<
                     duration: v.duration,
                 })
             }
-            Attr::Animated => return Some(MediaKind::Gif { name, size }),
             Attr::Audio(a) => {
                 return Some(MediaKind::Audio {
                     name,
