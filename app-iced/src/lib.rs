@@ -6308,9 +6308,11 @@ mod tests {
                 iced::Size::new(0.0, 0.0),
                 iced::Size::new(600.0, 5_000.0),
             );
+            let mut tree = Tree::empty();
+            element.as_widget().diff(&mut tree);
             let actual = element
                 .as_widget_mut()
-                .layout(&mut Tree::empty(), &renderer, &limits)
+                .layout(&mut tree, &renderer, &limits)
                 .size()
                 .height;
             assert!(

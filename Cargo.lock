@@ -4372,8 +4372,7 @@ checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 [[package]]
 name = "rlottie"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74b1485b7d3d35af9d248389250ebd0ab92ee9c989f1bb607d0aae51b1c66f6a"
+source = "git+https://github.com/Dayrll/rlottie-rs?rev=35239c7a9305dec4b0b08b91941478b948f55170#35239c7a9305dec4b0b08b91941478b948f55170"
 dependencies = [
  "rgb",
  "rlottie-sys",
@@ -4382,7 +4381,7 @@ dependencies = [
 [[package]]
 name = "rlottie-sys"
 version = "0.2.12"
-source = "git+https://github.com/Dayrll/rlottie-rs?rev=38d36b111e7ad4e115cb9ad917c48d2f773bad0d#38d36b111e7ad4e115cb9ad917c48d2f773bad0d"
+source = "git+https://github.com/Dayrll/rlottie-rs?rev=35239c7a9305dec4b0b08b91941478b948f55170#35239c7a9305dec4b0b08b91941478b948f55170"
 dependencies = [
  "bindgen 0.72.1",
  "pkg-config",

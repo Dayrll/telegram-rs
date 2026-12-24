@@ -20,6 +20,7 @@ panic = "abort"
 strip = true
 
 [patch.crates-io]
-# Static Windows builds need LOT_BUILD; macOS links libc++, not libstdc++.
-rlottie-sys = { git = "https://github.com/Dayrll/rlottie-rs", rev = "38d36b111e7ad4e115cb9ad917c48d2f773bad0d" }
+# Static Windows/macOS builds and portable paths need the fixes in this fork.
+rlottie = { git = "https://github.com/Dayrll/rlottie-rs", rev = "35239c7a9305dec4b0b08b91941478b948f55170" }
+rlottie-sys = { git = "https://github.com/Dayrll/rlottie-rs", rev = "35239c7a9305dec4b0b08b91941478b948f55170" }
 
