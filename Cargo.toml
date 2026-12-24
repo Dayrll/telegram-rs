@@ -21,6 +21,6 @@ strip = true
 
 [patch.crates-io]
 # Static Windows/macOS builds and portable paths need the fixes in this fork.
-rlottie = { git = "https://github.com/Dayrll/rlottie-rs", rev = "fb4670fc0cb66eb0bfe75449bdf81ded814bf255" }
-rlottie-sys = { git = "https://github.com/Dayrll/rlottie-rs", rev = "fb4670fc0cb66eb0bfe75449bdf81ded814bf255" }
+rlottie = { git = "https://github.com/Dayrll/rlottie-rs", rev = "21ffcb2613f44198f8b6683390591c9f5a2dd0f3" }
+rlottie-sys = { git = "https://github.com/Dayrll/rlottie-rs", rev = "21ffcb2613f44198f8b6683390591c9f5a2dd0f3" }
 

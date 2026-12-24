@@ -212,8 +212,9 @@ async fn muted_chats(tg: &Telegram) -> anyhow::Result<HashSet<PeerId>> {
         .context("timed out loading dialog notification settings")??
     {
         if let grammers_client::tl::enums::Dialog::Dialog(raw) = &dialog.raw {
-            if raw
-                .notify_settings
+            let grammers_client::tl::enums::PeerNotifySettings::Settings(settings) =
+                &raw.notify_settings;
+            if settings
                 .mute_until
                 .is_some_and(|until| until == i32::MAX || until > now)
             {
@@ -271,7 +272,8 @@ async fn account_updates(
         ),
     )
     .await
-    .context("timed out initializing updates")??;
+    .context("timed out initializing updates")?
+    .map_err(|error| anyhow::anyhow!("initializing updates: {error}"))?;
 
     let mut save = interval(SAVE_EVERY);
     save.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -416,7 +418,7 @@ async fn run_account_once(
         {
             return Ok(());
         }
-        account_updates(tg, account, notifications, stop).await
+        account_updates(&mut tg, account, notifications, stop).await
     }
     .await;
 

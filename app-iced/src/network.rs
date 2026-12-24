@@ -158,6 +158,7 @@ pub fn data_dir() -> PathBuf {
     if std::fs::metadata(ENV_FILE).is_ok() {
         return PathBuf::from(".");
     }
+    #[cfg(not(target_os = "windows"))]
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let base: Option<PathBuf> = {
         #[cfg(target_os = "linux")]

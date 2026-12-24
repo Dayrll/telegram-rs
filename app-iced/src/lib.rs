@@ -6140,7 +6140,7 @@ mod tests {
     #[test]
     fn background_events_stay_in_their_account() {
         let (mut app, first, second, root) = test_app();
-        update(
+        let _ = update(
             &mut app,
             Message::Ui(AccountEvent {
                 account: second,
@@ -6154,7 +6154,7 @@ mod tests {
         assert_eq!(app.accounts[&second].label, "Second User");
         assert_eq!(app.registry.active(), Some(first));
 
-        update(&mut app, Message::SwitchAccount(second));
+        let _ = update(&mut app, Message::SwitchAccount(second));
         assert_eq!(app.registry.active(), Some(second));
         std::fs::remove_dir_all(root).unwrap();
     }

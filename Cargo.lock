@@ -4382,7 +4382,7 @@ checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 [[package]]
 name = "rlottie"
 version = "0.5.4"
-source = "git+https://github.com/Dayrll/rlottie-rs?rev=fb4670fc0cb66eb0bfe75449bdf81ded814bf255#fb4670fc0cb66eb0bfe75449bdf81ded814bf255"
+source = "git+https://github.com/Dayrll/rlottie-rs?rev=21ffcb2613f44198f8b6683390591c9f5a2dd0f3#21ffcb2613f44198f8b6683390591c9f5a2dd0f3"
 dependencies = [
  "rgb",
  "rlottie-sys",
@@ -4391,7 +4391,7 @@ dependencies = [
 [[package]]
 name = "rlottie-sys"
 version = "0.2.12"
-source = "git+https://github.com/Dayrll/rlottie-rs?rev=fb4670fc0cb66eb0bfe75449bdf81ded814bf255#fb4670fc0cb66eb0bfe75449bdf81ded814bf255"
+source = "git+https://github.com/Dayrll/rlottie-rs?rev=21ffcb2613f44198f8b6683390591c9f5a2dd0f3#21ffcb2613f44198f8b6683390591c9f5a2dd0f3"
 dependencies = [
  "bindgen 0.72.1",
  "pkg-config",
