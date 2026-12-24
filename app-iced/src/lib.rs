@@ -448,6 +448,15 @@ fn lang_of<'a>(code: &'a [CodeSpan], range: &std::ops::Range<usize>) -> Option<&
         .filter(|l| !l.is_empty())
 }
 
+    scroll_perf: Option<ScrollPerf>,
+#[derive(Debug)]
+struct ScrollPerf {
+    started: std::time::Instant,
+    last: std::time::Instant,
+    phase: f32,
+}
+
+            scroll_perf: None,
 /// UI → application messages.
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -705,6 +714,9 @@ fn boot() -> (State, Task<Message>) {
 
 fn update(state: &mut State, msg: Message) -> Task<Message> {
     match msg {
+        Message::PerfTick if app.options.scroll_perf > 0.0 => {
+            return advance_scroll_perf(app);
+        }
         Message::TrayTick => {
             if app.tray_actions.quit.swap(false, Ordering::SeqCst) {
                 return iced::exit();
@@ -1039,13 +1051,7 @@ fn update_account(state: &mut State, msg: Message) -> Task<Message> {
         }
         Message::Scrolled(y) => state.on_scrolled(y),
         Message::DialogScrolled(y) => state.on_dialog_scrolled(y),
-        Message::PerfTick => {
-            if state.scroll_perf_dur > 0.0 {
-                state.advance_scroll_sim();
-            } else {
-                state.on_perf_tick();
-            }
-        }
+        Message::PerfTick => state.on_perf_tick(),
         Message::TopicChipPicked(root) => state.topic_select(root),
         Message::TopicCreateOpen => state.topic_open_create(),
         Message::TopicCreateTitle(t) => state.topic_title = t,
@@ -1066,6 +1072,70 @@ fn update_account(state: &mut State, msg: Message) -> Task<Message> {
     if state.scroll_to_bottom {
         state.scroll_to_bottom = false;
         return scroll_to_end_task();
+    }
+    Task::none()
+}
+
+fn scroll_content_range(cache: &crate::state::MsgLayoutCache) -> f32 {
+    (cache.total + LIST_BOTTOM_PAD - cache.view_h).max(0.0)
+}
+
+fn simulated_scroll_offset(phase: f32, range: f32) -> f32 {
+    if range <= 0.0 {
+        return 0.0;
+    }
+    let cycle = range * 2.0;
+    let phase = phase.rem_euclid(cycle);
+    if phase <= range { phase } else { cycle - phase }
+}
+
+fn advance_scroll_perf(app: &mut AppState) -> Task<Message> {
+    const PIXELS_PER_SECOND: f32 = 46.0 * 60.0;
+    let now = std::time::Instant::now();
+    if app.scroll_perf.is_none() {
+        app.scroll_perf = Some(ScrollPerf {
+            started: now,
+            last: now,
+            phase: 0.0,
+        });
+        rendered_since();
+    }
+    let perf = app.scroll_perf.as_mut().expect("initialized above");
+    let elapsed = now.duration_since(perf.started);
+    if elapsed.as_secs_f32() >= app.options.scroll_perf {
+        let views = rendered_since();
+        let seconds = elapsed.as_secs_f32().max(f32::EPSILON);
+        let fps = views as f32 / seconds;
+        let ms = if views == 0 { 0.0 } else { seconds * 1000.0 / views as f32 };
+        if let Ok(path) = std::env::var("TG_PERF_LOG") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(
+                    file,
+                    "FINAL fps={fps:.0} ms={ms:.2} views={views} views_s={fps:.0} n={views}"
+                );
+            }
+        }
+        return iced::exit();
+    }
+
+    let dt = now.duration_since(perf.last).as_secs_f32();
+    perf.last = now;
+    perf.phase += dt * PIXELS_PER_SECOND;
+    let phase = perf.phase;
+    let Some(account) = app.active_mut() else {
+        return Task::none();
+    };
+    let range = {
+        let cache = account
+            .state
+            .layout_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.as_ref().map(scroll_content_range)
+    };
+    if let Some(range) = range {
+        account.state.on_scrolled(simulated_scroll_offset(phase, range));
     }
     Task::none()
 }
@@ -4833,11 +4903,6 @@ pub fn messages_list(state: &State, pane_w: f32, view_h: f32) -> Element<'_> {
     let bottom_pad = total - tops.get(end).copied().unwrap_or(total);
 
     let mut cols = column![];
-    let mut prev_out = if start > 0 {
-        Some(out_at(start - 1))
-    } else {
-        None
-    };
     for i in start..end {
         let m = &state.messages[i];
         // `top_pad` already ends at this row's top and therefore includes the
@@ -5267,13 +5332,16 @@ fn avatar_circle(photo: Option<&str>, title: &str, size: f32) -> Element<'static
 
 /// Renders an avatar as a circular, alpha-masked `Handle`.
 ///
-/// The tiny-skia backend ignores `border_radius` on image widgets, so square
-/// images stay square. We decode the thumbnail once per (path, size), mask it
-/// with a circle and memoize the result — the raster pipeline keys its cache
-/// on `Handle::id()`, and `from_rgba` regenerates a fresh id on every call,
-/// so recomputing it per frame would defeat that cache.
-fn circular_avatar_handle(path: &str, size: f32) -> Option<image::Handle> {
-    use std::sync::Mutex;
+/// Cache identity includes the file's length and modification time, not just
+/// its path, so replacing an avatar cannot resurrect the old pixels. Failed
+/// decodes are cached under the same identity and bounded by the same LRU.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AvatarKey {
+    path: String,
+    px: u32,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
 
 struct AvatarEntry {
     handle: Option<image::Handle>,
@@ -5334,16 +5402,28 @@ fn circular_avatar_handle(path: &str, size: f32) -> Option<image::Handle> {
     let metadata = std::fs::metadata(path).ok()?;
     // Render at 2x so the circle stays crisp on HiDPI displays.
     let px = ((size * 2.0).round() as u32).max(8);
-    let key = (path.to_string(), px);
-    if let Some(h) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
-        return Some(h);
+    let key = AvatarKey {
+        path: path.to_string(),
+        px,
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    };
+    {
+        let cache = avatar_cache();
+        let mut cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(handle) = cache.get(&key) {
+            return handle;
+        }
     }
 
-    let handle = build_circular_avatar(path, px)?;
-    if let Ok(mut c) = cache.lock() {
-        c.insert(key, handle.clone());
-    }
-    Some(handle)
+    // Decode outside the cache lock; negative results are entries too.
+    let handle = build_circular_avatar(path, px);
+    let cache = avatar_cache();
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, handle.clone());
+    handle
 }
 
 fn build_circular_avatar(path: &str, px: u32) -> Option<image::Handle> {
@@ -5737,6 +5817,7 @@ fn window_size_from_args() -> (f32, f32) {
 mod tests {
     use super::*;
 
+            scroll_perf: None,
     #[test]
     fn body_spans_plain_text_stays_none() {
         assert!(body_spans("just words", &[]).is_none());
@@ -5814,6 +5895,23 @@ mod tests {
         let el = std::hint::black_box(messages_list(&state, 820.0, 610.0));
         let _ = el;
         assert_eq!(state.messages.len(), 300);
+    }
+
+    #[test]
+    fn scroll_perf_uses_content_extent_and_ping_pongs() {
+        let cache = crate::state::MsgLayoutCache {
+            pane_w: 600.0,
+            view_h: 600.0,
+            epoch: 0,
+            heights: vec![],
+            tops: vec![],
+            total: 950.0,
+        };
+        let range = scroll_content_range(&cache);
+        assert_eq!(range, 378.0);
+        assert_eq!(simulated_scroll_offset(100.0, range), 100.0);
+        assert_eq!(simulated_scroll_offset(range + 100.0, range), range - 100.0);
+        assert_eq!(simulated_scroll_offset(10.0, 0.0), 0.0);
     }
 
     #[test]
