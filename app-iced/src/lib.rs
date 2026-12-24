@@ -5140,8 +5140,8 @@ fn message_body_height(t: &str, code: &[CodeSpan], width: f32) -> f32 {
                 theme::font::CODE,
                 code_font(),
             );
-            // Card padding and its one-pixel border on both sides.
-            16.0 + 2.0 + tag_h + if tag.is_some() { 6.0 } else { 0.0 } + body_h
+            // Borders paint outside the layout; only vertical padding counts.
+            16.0 + tag_h + if tag.is_some() { 6.0 } else { 0.0 } + body_h
         } else {
             inline_height(body, local_code(code, range), width)
         };
@@ -5167,7 +5167,16 @@ fn est_row_height(state: &State, m: &MsgRow, pane_w: f32) -> f32 {
     if m.sticker.is_some() {
         let sender_h = if !m.out {
             m.sender_name.as_deref().map_or(0.0, |name| {
-                small_height(name, STICKER_SIZE) + 4.0
+                measured_text_height(
+                    name,
+                    Vec::new(),
+                    STICKER_SIZE,
+                    theme::font::TIMESTAMP,
+                    iced::Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..iced::Font::DEFAULT
+                    },
+                ) + 4.0
             })
         } else {
             0.0
@@ -5215,7 +5224,7 @@ fn est_row_height(state: &State, m: &MsgRow, pane_w: f32) -> f32 {
                 let labels_h = measured_text_height(
                     if doc.name.is_empty() { "File" } else { &doc.name },
                     Vec::new(),
-                    inner,
+                    1_000_000.0,
                     theme::font::MESSAGE,
                     iced::Font::DEFAULT,
                 ) + 2.0 + small_height("0", inner);
@@ -5245,7 +5254,17 @@ fn est_row_height(state: &State, m: &MsgRow, pane_w: f32) -> f32 {
 
     let mut content_h = body_h;
     if let Some(name) = sender {
-        content_h += 4.0 + small_height(name, inner);
+        content_h += 4.0
+            + measured_text_height(
+                name,
+                Vec::new(),
+                inner,
+                theme::font::TIMESTAMP,
+                iced::Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..iced::Font::DEFAULT
+                },
+            );
     }
     if let Some((label, snippet)) = quote {
         let quote_h = 28.0_f32.max(
