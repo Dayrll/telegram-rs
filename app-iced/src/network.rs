@@ -64,6 +64,19 @@ const QR_LOG_UNCHANGED_EVERY: u32 = 20;
 static UI_RX: std::sync::Mutex<Option<mpsc::UnboundedReceiver<UiMessage>>> =
     std::sync::Mutex::new(None);
 
+
+    fn error(
+        &self,
+        error: impl Into<String>,
+        chat_id: Option<i64>,
+        request_id: Option<u64>,
+    ) -> Result<(), mpsc::error::SendError<AccountEvent>> {
+        self.send(UiMessage::Error {
+            error: error.into(),
+            chat_id,
+            request_id,
+        })
+    }
 /// Per-user data directory under the XDG base (`…/telegram-rs`). A one-shot
 /// migration moves a legacy `…/tg` directory aside on first run so existing
 /// sessions (`.env`, `.tg.session`) and the media cache survive the rename
@@ -275,9 +288,9 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                     Ok(Some(session)) => session,
                     Ok(None) => FileSession::new(),
                     Err(error) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!(
+                        let _ = ui_tx.error(format!(
                             "Could not load the encrypted session: {error}"
-                        )));
+                        ), None, None);
                         return;
                     }
                 });
@@ -285,7 +298,7 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                 let api_id = match api_id(&env) {
                     Ok(id) => id,
                     Err(error) => {
-                        let _ = ui_tx.send(UiMessage::Error(error.to_string()));
+                        let _ = ui_tx.error(error.to_string(), None, None);
                         return;
                     }
                 };
@@ -293,7 +306,7 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                 let mut tg = match Telegram::connect(session.clone(), api_id).await {
                     Ok(tg) => tg,
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Could not connect: {e}")));
+                        let _ = ui_tx.error(format!("Could not connect: {e}"), None, None);
                         return;
                     }
                 };
@@ -313,9 +326,9 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                     )
                     .await;
                     if let Err(error) = save_secure(&session, &session_path, SESSION_ACCOUNT_ID) {
-                        let _ = ui_tx.send(UiMessage::Error(format!(
+                        let _ = ui_tx.error(format!(
                             "Could not save the encrypted session: {error}"
-                        )));
+                        ), None, None);
                         tg.shutdown().await;
                         return;
                     }
@@ -334,7 +347,7 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                         serve(tg, updates_rx, &ui_tx, &mut req_rx, &mut peers, &notify).await;
                     }
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Could not load chats: {e}")));
+                        let _ = ui_tx.error(format!("Could not load chats: {e}"), None, None);
                         tg.shutdown().await;
                     }
                 }
@@ -1432,7 +1445,11 @@ async fn serve_demo(
                         path: Some(file),
                     });
                 }
-                Request::Search { id, query } => {
+                Request::Search {
+                    id,
+                    query,
+                    request_id,
+                } => {
                     let q = query.to_lowercase();
                     let hits: Vec<SearchHit> = if let Some(chat_id) = id {
                         // In-chat: filter the chat's canned history.
@@ -1477,7 +1494,12 @@ async fn serve_demo(
                         hits.truncate(SEARCH_LIMIT);
                         hits
                     };
-                    let _ = ui_tx.send(UiMessage::SearchResults { id, query, hits });
+                    let _ = ui_tx.send(UiMessage::SearchResults {
+                        id,
+                        query,
+                        hits,
+                        request_id,
+                    });
                 }
                 Request::EditMessage { id, msg_id, text } => {
                     edits.insert(msg_id, text.clone());
@@ -1843,9 +1865,9 @@ async fn serve_demo(
                     // Invalidate the delayed QR task before the final UI event.
                     demo_qr_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if let Err(error) = purge_session_file(paths) {
-                        let _ = ui_tx.send(UiMessage::Error(format!(
+                        let _ = ui_tx.error(format!(
                             "Could not remove the local session: {error}"
-                        )));
+                        ), None, None);
                         continue;
                     }
                     clear_cache_dirs(&paths.data());
@@ -2004,10 +2026,8 @@ async fn serve_login(
             match req {
                 Request::LoginPhone { phone } => {
                     let Some(hash) = api_hash else {
-                        let _ = ui_tx.send(UiMessage::Error(
-                            "API_HASH is missing — rebuild with TG_API_HASH or add it to .env"
-                                .to_string(),
-                        ));
+                        let _ = ui_tx.error("API_HASH is missing — rebuild with TG_API_HASH or add it to .env"
+                            .to_string(), None, None);
                         continue;
                     };
                     match tg.request_login_code(hash, &phone).await {
@@ -2017,16 +2037,13 @@ async fn serve_login(
                             let _ = ui_tx.send(UiMessage::LoginCodeRequired);
                         }
                         Err(e) => {
-                            let _ = ui_tx
-                                .send(UiMessage::Error(format!("Could not send the code: {e}")));
+                            let _ = ui_tx.error(format!("Could not send the code: {e}"), None, None);
                         }
                     }
                 }
                 Request::LoginCode { code } => {
                     let Some(t) = token.as_ref() else {
-                        let _ = ui_tx.send(UiMessage::Error(
-                            "No code request in progress — enter your phone again".to_string(),
-                        ));
+                        let _ = ui_tx.error("No code request in progress — enter your phone again".to_string(), None, None);
                         continue;
                     };
                     match tg.sign_in(t, &code).await {
@@ -2046,19 +2063,17 @@ async fn serve_login(
                         }
                         Ok(Err(SignInError::InvalidCode)) => {
                             let _ =
-                                ui_tx.send(UiMessage::Error("Invalid code, try again".to_string()));
+                                ui_tx.error("Invalid code, try again".to_string(), None, None);
                         }
                         Ok(Err(SignInError::SignUpRequired)) => {
-                            let _ = ui_tx.send(UiMessage::Error(
-                                "This number is not registered. Sign up in the official Telegram app first (free)"
-                                    .to_string(),
-                            ));
+                            let _ = ui_tx.error("This number is not registered. Sign up in the official Telegram app first (free)"
+                                .to_string(), None, None);
                         }
                         Ok(Err(e)) => {
-                            let _ = ui_tx.send(UiMessage::Error(format!("Sign in failed: {e}")));
+                            let _ = ui_tx.error(format!("Sign in failed: {e}"), None, None);
                         }
                         Err(e) => {
-                            let _ = ui_tx.send(UiMessage::Error(format!("Sign in failed: {e}")));
+                            let _ = ui_tx.error(format!("Sign in failed: {e}"), None, None);
                         }
                     }
                 }
@@ -2076,11 +2091,10 @@ async fn serve_login(
                         }
                         Ok(Err(new_token)) => {
                             password = Some(new_token);
-                            let _ = ui_tx
-                                .send(UiMessage::Error("Wrong password, try again".to_string()));
+                            let _ = ui_tx.error("Wrong password, try again".to_string(), None, None);
                         }
                         Err(e) => {
-                            let _ = ui_tx.send(UiMessage::Error(format!("2FA failed: {e}")));
+                            let _ = ui_tx.error(format!("2FA failed: {e}"), None, None);
                         }
                     }
                 }
@@ -2736,14 +2750,18 @@ async fn serve(
 
         // Coalesce Search requests (the UI sends one per keystroke): keep the
         // latest query per mode, and split them from the interactive work.
-        let mut searches: Vec<(Option<i64>, String)> = Vec::new();
+        let mut searches: Vec<(Option<i64>, String, u64)> = Vec::new();
         let count = pending_in.len();
         let mut pending: Vec<Request> = Vec::with_capacity(count);
         for r in pending_in {
             match r {
-                Request::Search { id, query } => {
-                    searches.retain(|(m, _)| *m != id);
-                    searches.push((id, query.trim().to_string()));
+                Request::Search {
+                    id,
+                    query,
+                    request_id,
+                } => {
+                    searches.retain(|(m, _, _)| *m != id);
+                    searches.push((id, query.trim().to_string(), request_id));
                 }
                 other => pending.push(other),
             }
@@ -2763,7 +2781,7 @@ async fn serve(
         }
         // Run throttled searches: re-running the same query within the window
         // is skipped (typing floods → one MTProto round-trip per pause).
-        for (mode, query) in &searches {
+        for (mode, query, request_id) in &searches {
             let throttled = last_search
                 .as_ref()
                 .is_some_and(|(m, q, t)| m == mode && q == query && t.elapsed() < SEARCH_THROTTLE);
@@ -2777,6 +2795,7 @@ async fn serve(
                 Request::Search {
                     id: *mode,
                     query: query.clone(),
+                    request_id: *request_id,
                 },
                 peers,
                 &downloads,
@@ -2881,9 +2900,9 @@ async fn serve(
     downloads.shutdown().await;
     tg.shutdown().await;
     if let Err(error) = purge_session_file(paths) {
-        let _ = ui_tx.send(UiMessage::Error(format!(
+        let _ = ui_tx.error(format!(
             "Could not remove the local session: {error}"
-        )));
+        ), None, None);
         return;
     }
     clear_cache_dirs(&paths.data());
@@ -3395,11 +3414,11 @@ async fn handle_request(
                     }
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load messages: {e}")));
+                    let _ = ui_tx.error(format!("Could not load messages: {e}"), Some(id), None);
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::DownloadAvatar { chat_id } => {
@@ -3452,12 +3471,12 @@ async fn handle_request(
                         );
                     }
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                        let _ = ui_tx.error(format!("Send failed: {e}"), Some(id), None);
                     }
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::SendMedia {
@@ -3481,7 +3500,7 @@ async fn handle_request(
             ),
             None => {
                 cleanup_clipboard_temp(std::path::Path::new(&path));
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::ForwardMessage {
@@ -3491,21 +3510,21 @@ async fn handle_request(
         } => match (peers.get(&from_chat), peers.get(&to_chat)) {
             (Some((_, from_peer)), Some((_, to_peer))) => {
                 if let Err(e) = tg.forward_message(from_peer, msg_id, to_peer).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Forward failed: {e}")));
+                    let _ = ui_tx.error(format!("Forward failed: {e}"), Some(id), None);
                 }
             }
             _ => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::SendReaction { id, msg_id, emoji } => match peers.get(&id) {
             Some((_, peer_ref)) => {
                 if let Err(e) = tg.send_reaction(peer_ref, msg_id, &emoji).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Reaction failed: {e}")));
+                    let _ = ui_tx.error(format!("Reaction failed: {e}"), Some(id), None);
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::DownloadDoc { chat_id, msg_id } => {
@@ -3549,11 +3568,11 @@ async fn handle_request(
                     .send_sticker(peer_ref, doc_id, access_hash, file_reference, None)
                     .await
                 {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                    let _ = ui_tx.error(format!("Send failed: {e}"), Some(id), None);
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::GetStickerSets => match tg.sticker_sets().await {
@@ -3591,9 +3610,7 @@ async fn handle_request(
                 let _ = ui_tx.send(UiMessage::StickerSets(bridge_sets));
             }
             Err(e) => {
-                let _ = ui_tx.send(UiMessage::Error(format!(
-                    "Could not load sticker packs: {e}"
-                )));
+                let _ = ui_tx.error(format!("Could not load sticker packs: {e}"), None, None);
             }
         },
         Request::GetMe => match tg.get_me().await {
@@ -3607,7 +3624,7 @@ async fn handle_request(
                 }));
             }
             Err(e) => {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not load profile: {e}")));
+                let _ = ui_tx.error(format!("Could not load profile: {e}"), None, None);
             }
         },
         Request::UpdateProfile {
@@ -3616,7 +3633,7 @@ async fn handle_request(
             bio,
         } => {
             if let Err(e) = tg.update_profile(first_name, last_name, bio).await {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not update profile: {e}")));
+                let _ = ui_tx.error(format!("Could not update profile: {e}"), None, None);
             }
             // Echo the refreshed profile either way (server state is the truth).
             match tg.get_me().await {
@@ -3630,7 +3647,7 @@ async fn handle_request(
                     }));
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load profile: {e}")));
+                    let _ = ui_tx.error(format!("Could not load profile: {e}"), None, None);
                 }
             }
         }
@@ -3649,12 +3666,12 @@ async fn handle_request(
                 let _ = ui_tx.send(UiMessage::Sessions(sessions));
             }
             Err(e) => {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not list sessions: {e}")));
+                let _ = ui_tx.error(format!("Could not list sessions: {e}"), None, None);
             }
         },
         Request::RevokeSession { hash } => {
             if let Err(e) = tg.revoke_session(hash).await {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not revoke session: {e}")));
+                let _ = ui_tx.error(format!("Could not revoke session: {e}"), None, None);
             } else {
                 let _ = ui_tx.send(UiMessage::SessionRevoked { hash });
             }
@@ -3666,13 +3683,18 @@ async fn handle_request(
         }
         // Logout is intercepted by `serve` so it can stop tasks and the runner.
         Request::LogOut => {}
-        Request::Search { id, query } => {
+        Request::Search {
+            id,
+            query,
+            request_id,
+        } => {
             if query.is_empty() {
                 // Nothing typed: clear the results instead of listing "all".
                 let _ = ui_tx.send(UiMessage::SearchResults {
                     id,
                     query: String::new(),
                     hits: Vec::new(),
+                    request_id,
                 });
                 return;
             }
@@ -3696,7 +3718,11 @@ async fn handle_request(
                             })
                             .collect(),
                         Err(e) => {
-                            let _ = ui_tx.send(UiMessage::Error(format!("Search failed: {e}")));
+                            let _ = ui_tx.error(
+                                format!("Search failed: {e}"),
+                                Some(chat_id),
+                                Some(request_id),
+                            );
                             return;
                         }
                     }
@@ -3718,31 +3744,40 @@ async fn handle_request(
                         })
                         .collect(),
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Search failed: {e}")));
+                        let _ = ui_tx.error(
+                            format!("Search failed: {e}"),
+                            id,
+                            Some(request_id),
+                        );
                         return;
                     }
                 },
             };
-            let _ = ui_tx.send(UiMessage::SearchResults { id, query, hits });
+            let _ = ui_tx.send(UiMessage::SearchResults {
+                id,
+                query,
+                hits,
+                request_id,
+            });
         }
         Request::EditMessage { id, msg_id, text } => match peers.get(&id) {
             Some((_, peer_ref)) => {
                 if let Err(e) = tg.edit_message(peer_ref, msg_id, &text).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Edit failed: {e}")));
+                    let _ = ui_tx.error(format!("Edit failed: {e}"), Some(id), None);
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::DeleteMessage { id, msg_id } => match peers.get(&id) {
             Some((_, peer_ref)) => {
                 if let Err(e) = tg.delete_message(peer_ref, msg_id).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Delete failed: {e}")));
+                    let _ = ui_tx.error(format!("Delete failed: {e}"), Some(id), None);
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::PinMessage { id, msg_id, pin } => match peers.get(&id) {
@@ -3760,12 +3795,12 @@ async fn handle_request(
                         });
                     }
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Pin failed: {e}")));
+                        let _ = ui_tx.error(format!("Pin failed: {e}"), Some(id), None);
                     }
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::CreateChannel {
@@ -3802,19 +3837,23 @@ async fn handle_request(
                             let _ = ui_tx.send(UiMessage::ChatCreated { id });
                         }
                         Ok(()) => {
-                            let _ = ui_tx.send(UiMessage::Error(
-                                "Chat was created, but is not available yet".to_string(),
-                            ));
+                            let _ = ui_tx.error(
+                                "Chat was created, but is not available yet",
+                                Some(id),
+                                None,
+                            );
                         }
                         Err(error) => {
-                            let _ = ui_tx.send(UiMessage::Error(format!(
-                                "Chat was created, but could not be loaded: {error}"
-                            )));
+                            let _ = ui_tx.error(
+                                format!("Chat was created, but could not be loaded: {error}"),
+                                Some(id),
+                                None,
+                            );
                         }
                     }
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not create chat: {e}")));
+                    let _ = ui_tx.error(format!("Could not create chat: {e}"), None, None);
                 }
             }
         }
@@ -3831,7 +3870,7 @@ async fn handle_request(
                     let _ = ui_tx.send(UiMessage::ChatGone { id });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not remove the chat: {e}")));
+                    let _ = ui_tx.error(format!("Could not remove the chat: {e}"), Some(id), None);
                 }
             }
         }
@@ -3842,11 +3881,11 @@ async fn handle_request(
                     let _ = refresh_dialogs(tg, ui_tx, peers, &downloads.cache).await;
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Rename failed: {e}")));
+                    let _ = ui_tx.error(format!("Rename failed: {e}"), Some(id), None);
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::GetChatInfo { id } => match peers.get(&id) {
@@ -3855,17 +3894,17 @@ async fn handle_request(
                     let _ = ui_tx.send(UiMessage::ChatInfo(chat_detail_to_bridge(detail)));
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load info: {e}")));
+                    let _ = ui_tx.error(format!("Could not load info: {e}"), Some(id), None);
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::SetMuted { id, muted } => {
             if let Some((_, peer_ref)) = peers.get(&id) {
                 if let Err(e) = tg.set_muted(peer_ref, muted).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not update mute: {e}")));
+                    let _ = ui_tx.error(format!("Could not update mute: {e}"), Some(id), None);
                 }
             }
         }
@@ -3877,9 +3916,11 @@ async fn handle_request(
                     tg.unblock_user(peer_ref).await
                 };
                 if let Err(e) = res {
-                    let _ = ui_tx.send(UiMessage::Error(format!(
-                        "Could not update block status: {e}"
-                    )));
+                    let _ = ui_tx.error(
+                        format!("Could not update block status: {e}"),
+                        Some(id),
+                        None,
+                    );
                 }
             }
         }
@@ -3889,17 +3930,21 @@ async fn handle_request(
                     let _ = ui_tx.send(UiMessage::Privacy { key, preset });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!(
-                        "Could not read privacy setting: {e}"
-                    )));
+                    let _ = ui_tx.error(
+                        format!("Could not read privacy setting: {e}"),
+                        None,
+                        None,
+                    );
                 }
             }
         }
         Request::SetPrivacy { key, preset } => {
             if let Err(e) = tg.set_privacy(key, preset).await {
-                let _ = ui_tx.send(UiMessage::Error(format!(
-                    "Could not update privacy setting: {e}"
-                )));
+                let _ = ui_tx.error(
+                    format!("Could not update privacy setting: {e}"),
+                    None,
+                    None,
+                );
             }
         }
         Request::GetParticipants { id } => match peers.get(&id) {
@@ -3920,11 +3965,11 @@ async fn handle_request(
                     });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load members: {e}")));
+                    let _ = ui_tx.error(format!("Could not load members: {e}"), Some(id), None);
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::KickParticipant { id, user_id } => match peers.get(&id) {
@@ -3936,11 +3981,11 @@ async fn handle_request(
                     });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Kick failed: {e}")));
+                    let _ = ui_tx.error(format!("Kick failed: {e}"), Some(id), None);
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::AdminPromote { id, user_id } | Request::AdminDemote { id, user_id } => {
@@ -3963,11 +4008,15 @@ async fn handle_request(
                     });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(if promote {
-                        format!("Promote failed: {e}")
-                    } else {
-                        format!("Demote failed: {e}")
-                    }));
+                    let _ = ui_tx.error(
+                        if promote {
+                            format!("Promote failed: {e}")
+                        } else {
+                            format!("Demote failed: {e}")
+                        },
+                        Some(id),
+                        None,
+                    );
                 }
             }
         }
@@ -3984,15 +4033,19 @@ async fn handle_request(
                     });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(if kick_only {
-                        format!("Remove failed: {e}")
-                    } else {
-                        format!("Ban failed: {e}")
-                    }));
+                    let _ = ui_tx.error(
+                        if kick_only {
+                            format!("Remove failed: {e}")
+                        } else {
+                            format!("Ban failed: {e}")
+                        },
+                        Some(id),
+                        None,
+                    );
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::GetTopics { id } => match peers.get(&id) {
@@ -4010,7 +4063,7 @@ async fn handle_request(
                 });
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::GetTopicMessages { id, topic_root } => match peers.get(&id) {
@@ -4031,14 +4084,16 @@ async fn handle_request(
                         });
                     }
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!(
-                            "Could not load topic: {e}"
-                        )));
+                        let _ = ui_tx.error(
+                            format!("Could not load topic: {e}"),
+                            Some(id),
+                            None,
+                        );
                     }
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::CreateTopic { id, title } => match peers.get(&id) {
@@ -4066,11 +4121,11 @@ async fn handle_request(
                     }
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not create topic: {e}")));
+                    let _ = ui_tx.error(format!("Could not create topic: {e}"), Some(id), None);
                 }
             },
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::SendTopicMessage {
@@ -4109,12 +4164,12 @@ async fn handle_request(
                         );
                     }
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                        let _ = ui_tx.error(format!("Send failed: {e}"), Some(id), None);
                     }
                 }
             }
             None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+                let _ = ui_tx.error("Unknown chat".to_string(), Some(id), None);
             }
         },
         Request::LoginPhone { .. }
@@ -4271,7 +4326,7 @@ fn spawn_upload(
             }
             Err(e) => {
                 let _ = ui_tx.send(UiMessage::UploadFailed { chat_id, token });
-                let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                let _ = ui_tx.error(format!("Send failed: {e}"), Some(chat_id), None);
             }
         }
     });
