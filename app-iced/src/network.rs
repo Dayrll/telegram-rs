@@ -323,7 +323,7 @@ pub fn spawn_network(demo: bool, big: bool, notify: Arc<NotifyPref>) -> Unbounde
                 let updates_rx = tg.take_updates();
 
                 let mut peers: HashMap<i64, (String, PeerRef)> = HashMap::new();
-                match refresh_dialogs(&tg, &ui_tx, &mut peers).await {
+                match refresh_dialogs(&tg, &ui_tx, &mut peers, &paths.data()).await {
                     Ok(()) => {
                         serve(tg, updates_rx, &ui_tx, &mut req_rx, &mut peers, &notify).await;
                     }
@@ -2595,8 +2595,10 @@ async fn refresh_dialogs(
     tg: &Telegram,
     ui_tx: &mpsc::UnboundedSender<UiMessage>,
     peers: &mut HashMap<i64, (String, PeerRef)>,
+    cache: &Path,
 ) -> anyhow::Result<()> {
     let dialogs = tg.get_dialogs().await?;
+    let avatars: HashMap<i64, String> = avatar_files(cache).into_iter().collect();
     peers.clear();
     let rows: Vec<ChatRow> = dialogs
         .iter()
@@ -2609,7 +2611,9 @@ async fn refresh_dialogs(
                 subtitle: d.last_message.clone().unwrap_or_default(),
                 date: d.last_date.unwrap_or(0),
                 unread: d.unread_count,
-                avatar_path: None,
+                // `Dialogs` replaces the UI rows, so carry every memoized
+                // avatar instead of blanking photos until the next download.
+                avatar_path: avatars.get(&id).cloned(),
             })
         })
         .collect();
@@ -3562,7 +3566,7 @@ async fn handle_request(
             match result {
                 Ok(id) => {
                     // The new chat must be resolvable before the UI opens it.
-                    let _ = refresh_dialogs(tg, ui_tx, peers).await;
+                    let _ = refresh_dialogs(tg, ui_tx, peers, &downloads.cache).await;
                     let _ = ui_tx.send(UiMessage::ChatCreated { id });
                 }
                 Err(e) => {
@@ -3579,7 +3583,7 @@ async fn handle_request(
                 Ok(()) => {
                     peers.remove(&id);
                     // Keep the list in sync (subtitle/date of the gone chat).
-                    let _ = refresh_dialogs(tg, ui_tx, peers).await;
+                    let _ = refresh_dialogs(tg, ui_tx, peers, &downloads.cache).await;
                     let _ = ui_tx.send(UiMessage::ChatGone { id });
                 }
                 Err(e) => {
@@ -3591,7 +3595,7 @@ async fn handle_request(
             Some((_, peer_ref)) => match tg.edit_chat_title(peer_ref, &title).await {
                 Ok(()) => {
                     // Refreshed list carries the new title.
-                    let _ = refresh_dialogs(tg, ui_tx, peers).await;
+                    let _ = refresh_dialogs(tg, ui_tx, peers, &downloads.cache).await;
                 }
                 Err(e) => {
                     let _ = ui_tx.send(UiMessage::Error(format!("Rename failed: {e}")));
