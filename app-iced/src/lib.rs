@@ -1057,6 +1057,7 @@ fn update_account(state: &mut State, msg: Message) -> Task<Message> {
         Message::TopicCreateTitle(t) => state.topic_title = t,
         Message::TopicCreateSubmit => state.topic_submit_create(),
         Message::TopicCreateCancel => state.topic_cancel_create(),
+        Message::SwitchAccount(_) | Message::AddAccount | Message::TrayTick => {}
     }
     // A downloaded document was clicked: hand it to the system opener.
     if let Some(path) = state.open_file.take() {
