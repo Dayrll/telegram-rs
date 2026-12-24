@@ -21,5 +21,5 @@ strip = true
 
 [patch.crates-io]
 # Static Windows builds need LOT_BUILD; macOS links libc++, not libstdc++.
-rlottie-sys = { git = "https://github.com/Dayrll/rlottie-rs", rev = "8ed79f8a18dcfc9789f35c7529eb699f664f0faf" }
+rlottie-sys = { git = "https://github.com/Dayrll/rlottie-rs", rev = "7d63a896cf046e14a70b85b16ac25beaf060bdda" }
 
