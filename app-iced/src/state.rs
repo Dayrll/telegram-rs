@@ -328,6 +328,8 @@ pub struct State {
     pub react_picker: bool,
     /// Message id being edited; its old text lives in `composer`.
     pub editing: Option<i32>,
+    /// Composer draft displaced by the active edit, restored on submit/Escape.
+    edit_draft: Option<String>,
 
     // -----------------------------------------------------------------
     // Group/channel creation + chat management
@@ -613,6 +615,7 @@ impl State {
             react_msg_id: None,
             react_picker: false,
             editing: None,
+            edit_draft: None,
             create_menu_open: false,
             create_dialog: None,
             create_title: String::new(),
@@ -1693,8 +1696,7 @@ impl State {
             return; // reaction strip (and expandable picker) closed itself
         }
         if self.editing.is_some() {
-            self.editing = None;
-            self.composer.clear();
+            self.restore_edit_draft();
         }
         if self.reply_target.take().is_some() {
             // Reply cancelled; keep the typed text.
@@ -1791,9 +1793,20 @@ impl State {
         if let Some(menu) = self.context_menu.take() {
             self.invalidate_layout();
             if let Some(m) = self.messages.get(menu.row) {
+                if self.editing.is_none() {
+                    self.edit_draft = Some(std::mem::take(&mut self.composer));
+                }
                 self.editing = Some(m.id);
                 self.composer = m.text.clone();
             }
+        }
+    }
+
+    fn restore_edit_draft(&mut self) {
+        if self.editing.take().is_some() {
+            self.composer = self.edit_draft.take().unwrap_or_default();
+        } else {
+            self.edit_draft = None;
         }
     }
 
@@ -2560,6 +2573,7 @@ impl State {
         self.react_msg_id = None;
         self.react_picker = false;
         self.editing = None;
+        self.edit_draft = None;
         self.composer.clear();
         self.drafts.clear();
         self.schedule_at = None;
@@ -2703,6 +2717,10 @@ impl State {
                     m.code.clear();
                 }
             }
+            self.composer = self.edit_draft.take().unwrap_or_default();
+            self.scroll_to_bottom = true;
+            self.invalidate_layout();
+            return;
         } else if let Some(id) = self.open_chat {
             let reply_to = self.reply_target.take().map(|r| r.msg_id);
             // Optimistic local send: the id and date are unknown (incoming
@@ -2915,6 +2933,7 @@ impl State {
     /// Open a chat.
     pub fn open_chat(&mut self, id: i64) {
         crate::audio::stop();
+        self.restore_edit_draft();
         // Persist the outgoing draft of the chat we're leaving (if any) before
         // the composer is reset, then restore the target chat's draft.
         let prev = self.open_chat;
@@ -2965,6 +2984,7 @@ impl State {
     /// Back to the chat list: closes the open chat and clears the
     /// conversation-scoped state (also forgets the `last-chat` marker).
     pub fn close_chat(&mut self) {
+        self.restore_edit_draft();
         self.save_draft_if_open(self.open_chat);
         self.open_chat = None;
         self.composer.clear();
@@ -3752,6 +3772,24 @@ mod tests {
         assert!(state.editing.is_none());
         assert!(state.composer.is_empty());
         assert!(state.context_menu.is_none());
+    }
+
+    #[test]
+    fn edit_cancel_and_submit_restore_the_displaced_draft() {
+        let (mut state, _) = demo_state();
+        state.composer = "unfinished draft".into();
+        state.open_context(1);
+        state.context_edit();
+        assert_eq!(state.composer, "mine");
+        state.escape();
+        assert_eq!(state.composer, "unfinished draft");
+
+        state.open_context(1);
+        state.context_edit();
+        state.composer = "replacement".into();
+        state.submit();
+        assert_eq!(state.composer, "unfinished draft");
+        assert_eq!(state.messages[1].text, "replacement");
     }
 
     #[test]
