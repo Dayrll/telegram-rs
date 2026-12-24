@@ -723,10 +723,8 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
             }
             if app.tray_actions.open.swap(false, Ordering::SeqCst) {
                 return iced::window::latest().and_then(|id| {
-                    Task::batch([
-                        iced::window::set_mode(id, iced::window::Mode::Windowed),
-                        iced::window::gain_focus(id),
-                    ])
+                    iced::window::set_mode(id, iced::window::Mode::Windowed)
+                        .chain(iced::window::gain_focus(id))
                 });
             }
             return Task::none();
