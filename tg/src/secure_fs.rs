@@ -102,7 +102,7 @@ impl AtomicFile {
 
     pub fn commit(mut self) -> io::Result<()> {
         self.file.sync_all()?;
-        fs::rename(&self.temp_path, &self.destination)?;
+        replace_file(&self.temp_path, &self.destination)?;
         sync_parent(&self.destination)?;
         self.committed = true;
         Ok(())
@@ -111,7 +111,7 @@ impl AtomicFile {
     /// Commits to a different path after the final name becomes known.
     pub fn commit_to(mut self, destination: &Path) -> io::Result<()> {
         self.file.sync_all()?;
-        fs::rename(&self.temp_path, destination)?;
+        replace_file(&self.temp_path, destination)?;
         sync_parent(destination)?;
         self.committed = true;
         Ok(())
@@ -139,6 +139,44 @@ pub fn read_magic_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(4);
     File::open(path)?.take(4).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: both buffers are NUL-terminated and remain alive for the call;
+    // MoveFileExW does not retain their pointers.
+    let result = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {
