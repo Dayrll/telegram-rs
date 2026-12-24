@@ -1861,6 +1861,7 @@ async fn serve_demo(
                     id,
                     doc_id,
                     access_hash: _,
+                    random_id,
                 } => {
                     let doc = demo_stickers
                         .iter()
@@ -1872,7 +1873,7 @@ async fn serve_demo(
                     let _ = ui_tx.send(UiMessage::NewMessage {
                         chat_id: id,
                         id: nid,
-                        random_id: None,
+                        random_id: Some(random_id),
                         upload_token: None,
                         text: String::new(),
                         code: vec![],
@@ -3717,6 +3718,7 @@ async fn handle_request(
             id,
             doc_id,
             access_hash,
+            random_id,
         } => match peers.get(&id) {
             Some((_, peer_ref)) => {
                 let file_reference = downloads
@@ -3726,11 +3728,30 @@ async fn handle_request(
                     .get(&doc_id)
                     .map(|(_, r)| r.clone())
                     .unwrap_or_default();
-                if let Err(e) = tg
+                match tg
                     .send_sticker(peer_ref, doc_id, access_hash, file_reference, None)
                     .await
                 {
-                    let _ = ui_tx.error_scoped(format!("Send failed: {e}"), Some(id), None);
+                    Ok(msg_id) => {
+                        let date = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs() as i32;
+                        echo_sent(
+                            ui_tx,
+                            id,
+                            msg_id,
+                            String::new(),
+                            date,
+                            None,
+                            None,
+                            Some(random_id),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        let _ = ui_tx.error_scoped(format!("Send failed: {e}"), Some(id), None);
+                    }
                 }
             }
             None => {

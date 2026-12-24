@@ -355,6 +355,7 @@ pub enum Request {
         id: i64,
         doc_id: i64,
         access_hash: i64,
+        random_id: i64,
     },
     /// Lists the installed sticker packs (picker panel).
     GetStickerSets,

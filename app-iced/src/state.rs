@@ -2871,9 +2871,17 @@ impl State {
             return;
         };
         // Optimistic local row (id = 0, merged by the echo).
+        let random_id = match tg::session::random_account_id() {
+            Ok(id) => id as i64,
+            Err(error) => {
+                self.status = format!("Could not generate a send id: {error}");
+                return;
+            }
+        };
         self.insert_local_message(MsgRow {
             reply_to: self.topic_selected,
             reply_to_top: self.topic_selected,
+            random_id: Some(random_id),
             sticker: Some(StickerMeta { alt }),
             ..MsgRow::text(0, String::new(), 0, true)
         });
@@ -2881,6 +2889,7 @@ impl State {
             id,
             doc_id,
             access_hash,
+            random_id,
         });
         self.sticker_picker_open = false;
         self.scroll_to_bottom = true;
@@ -3660,7 +3669,7 @@ mod tests {
         let reqs = drain(&mut req_rx);
         assert!(matches!(
             reqs.last(),
-            Some(Request::EditMessage { id: 42, msg_id: 2, text }) if text == "edited"
+            Some(Request::EditMessage { id: 42, msg_id: 2, text }) if text == "edited 😀"
         ));
     }
 
@@ -3938,7 +3947,9 @@ mod tests {
         }];
         state.on_message(UiMessage::ChatRead { id: 42 });
         assert_eq!(state.dialogs[0].unread, 0);
-        assert!(state.messages.iter().all(|m| !m.out || m.read));
+        // Read receipts are only confirmed by `OutboxRead`; the badge update
+        // must not mark our outgoing rows read on the strength of a list event.
+        assert!(state.messages.iter().filter(|m| m.out).all(|m| !m.read));
     }
 
     #[test]
@@ -5657,7 +5668,8 @@ mod tests {
                 Some(Request::SendSticker {
                     id: 42,
                     doc_id: 900_000_002,
-                    access_hash: 22
+                    access_hash: 22,
+                    ..
                 })
             ),
             "expected SendSticker with the picked doc, got {reqs:?}"
@@ -5667,6 +5679,7 @@ mod tests {
         let last = state.messages.last().expect("optimistic row");
         assert_eq!(last.id, 0);
         assert_eq!(last.sticker.as_ref().map(|s| s.alt.as_str()), Some("⭐"));
+        let random_id = last.random_id;
 
         // The echo merges into the optimistic row and keeps the sticker.
         state.on_message(UiMessage::NewMessage {
@@ -5686,7 +5699,7 @@ mod tests {
             sender_name: None,
             sender_id: None,
             reactions: vec![],
-            random_id: None,
+            random_id,
             upload_token: None,
         });
         assert!(
