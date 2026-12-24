@@ -2677,6 +2677,13 @@ impl State {
             for m in &mut self.messages {
                 if m.id == msg_id {
                     m.text = text.clone();
+                    m.code.clear();
+                }
+            }
+            for m in &mut self.topic_all_messages {
+                if m.id == msg_id {
+                    m.text = text.clone();
+                    m.code.clear();
                 }
             }
         } else if let Some(id) = self.open_chat {
@@ -3373,10 +3380,18 @@ mod tests {
     #[test]
     fn edit_flows_back_into_the_row_and_sends_request() {
         let (mut state, mut req_rx) = demo_state();
+        state.messages[1].code = vec![crate::bridge::CodeSpan {
+            start: 0,
+            end: "mine".len(),
+            block: None,
+        }];
+        state.topic_all_messages = state.messages.clone();
         state.editing = Some(2);
-        state.composer = "edited".into();
+        state.composer = "edited 😀".into();
         state.submit();
-        assert_eq!(state.messages[1].text, "edited");
+        assert_eq!(state.messages[1].text, "edited 😀");
+        assert!(state.messages[1].code.is_empty());
+        assert!(state.topic_all_messages[1].code.is_empty());
         assert!(state.editing.is_none());
         let reqs = drain(&mut req_rx);
         assert!(matches!(
