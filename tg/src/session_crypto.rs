@@ -2,6 +2,8 @@
 //!
 //! Wire format: `VERSIONED_MAGIC || nonce (24 bytes) || ciphertext || tag (16 bytes)`.
 
+use std::fs::OpenOptions;
+use std::hash::{Hash, Hasher};
 use std::io;
 
 use chacha20poly1305::{
@@ -31,26 +33,33 @@ impl SessionCipher {
 
     pub fn load_or_create(account_id: &str) -> io::Result<Self> {
         let entry = Entry::new(KEYRING_SERVICE, account_id).map_err(io::Error::other)?;
+        // Keyring backends do not provide atomic create-if-absent. Serialize
+        // first use across processes so two successful writes cannot leave
+        // each process holding a different encryption key.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        account_id.hash(&mut hasher);
+        let lock_path = std::env::temp_dir().join(format!(
+            "telegram-rs-session-keyring-{:016x}.lock",
+            hasher.finish()
+        ));
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        std::fs::File::lock(&lock)?;
         let key = match entry.get_secret() {
             Ok(secret) => secret.try_into().map_err(|_| {
                 invalid_data("stored Telegram session key has an invalid length")
             })?,
             Err(keyring::Error::NoEntry) => {
                 let mut key = <[u8; KEY_LEN]>::try_generate().map_err(io::Error::other)?;
-                match entry.set_secret(&key) {
-                    Ok(()) => key,
-                    Err(set_error) => {
-                        key.zeroize();
-                        // Another process may have initialized the entry first. Use
-                        // its key so both processes can decrypt the same sessions.
-                        match entry.get_secret() {
-                            Ok(secret) => secret.try_into().map_err(|_| {
-                                invalid_data("stored Telegram session key has an invalid length")
-                            })?,
-                            Err(_) => return Err(io::Error::other(set_error)),
-                        }
-                    }
+                if let Err(error) = entry.set_secret(&key) {
+                    key.zeroize();
+                    return Err(io::Error::other(error));
                 }
+                key
             }
             Err(error) => return Err(io::Error::other(error)),
         };

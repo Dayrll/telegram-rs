@@ -1485,11 +1485,12 @@ fn created_chat_id(updates: tl::enums::Updates) -> Option<i64> {
         _ => return None,
     };
     updates.into_iter().find_map(|update| {
-        let tl::enums::Update::NewMessage(tl::types::UpdateNewMessage {
-            message: tl::enums::Message::Service(service),
-            ..
-        }) = update
-        else {
+        let message = match update {
+            tl::enums::Update::NewMessage(update) => update.message,
+            tl::enums::Update::NewChannelMessage(update) => update.message,
+            _ => return None,
+        };
+        let tl::enums::Message::Service(service) = message else {
             return None;
         };
         if !matches!(
