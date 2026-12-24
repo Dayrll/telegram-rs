@@ -56,17 +56,22 @@ impl Telegram {
     /// `bot_forum_can_manage_topics` on the bot's `User` — such peers are not
     /// `Channel`s, so `GetChannels` returns an empty list for them).
     pub async fn is_forum(&self, channel: &PeerRef) -> Result<bool> {
-        let res = self
+        let is_user = channel.id.kind() == grammers_session::types::PeerKind::User;
+        let channel_forum = match self
             .client()
             .invoke(&tl::functions::channels::GetChannels {
                 id: vec![(*channel).into()],
             })
             .await
-            .context("fetching channel")?;
-        if res.chats().into_iter().any(|c| match c {
-            tl::enums::Chat::Channel(ch) => ch.forum,
-            _ => false,
-        }) {
+        {
+            Ok(res) => res.chats().into_iter().any(|c| match c {
+                tl::enums::Chat::Channel(ch) => ch.forum,
+                _ => false,
+            }),
+            Err(_) if is_user => false,
+            Err(error) => return Err(error).context("fetching channel"),
+        };
+        if channel_forum {
             return Ok(true);
         }
         if let grammers_client::peer::Peer::User(u) = self
