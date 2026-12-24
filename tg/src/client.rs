@@ -1730,27 +1730,51 @@ fn transcode_ogg_for_playback(cached: &std::path::Path) -> Option<std::path::Pat
     if wav.exists() {
         return Some(wav);
     }
+    let staging = match AtomicFile::new(&wav) {
+        Ok(staging) => staging,
+        Err(error) => {
+            eprintln!("voice transcode staging failed for {}: {error}", cached.display());
+            return Some(cached.to_path_buf());
+        }
+    };
     let out = std::process::Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(cached)
-        .arg(&wav)
+        .arg(staging.path())
         .output();
-    match out {
-        Ok(o) if o.status.success() => Some(wav),
-        other => {
-            // Keep serving the ORIGINAL ogg path: playback falls back to the
-            // system player (which decodes Opus natively) instead of losing
-            // the download entirely.
-            eprintln!(
-                "voice transcode failed for {}: {:?}",
-                cached.display(),
-                other
-                    .map(|o| o.stderr)
-                    .map(|e| String::from_utf8_lossy(&e).into_owned())
-            );
-            Some(cached.to_path_buf())
+    let valid = match &out {
+        Ok(output) if output.status.success() => {
+            let size_valid = std::fs::metadata(staging.path())
+                .ok()
+                .is_some_and(|metadata| (12..=MAX_DOWNLOAD_SIZE).contains(&metadata.len()));
+            let mut header = [0; 12];
+            size_valid
+                && std::fs::File::open(staging.path())
+                    .and_then(|mut file| file.read_exact(&mut header))
+                    .is_ok()
+                && header.starts_with(b"RIFF")
+                && &header[8..] == b"WAVE"
         }
+        _ => false,
+    };
+    if valid {
+        return match staging.commit() {
+            Ok(()) => Some(wav),
+            Err(error) => {
+                eprintln!("voice transcode commit failed for {}: {error}", cached.display());
+                Some(cached.to_path_buf())
+            }
+        };
     }
+    // Keep serving the ORIGINAL ogg path: playback falls back to the system
+    // player (which decodes Opus natively) instead of losing the download.
+    eprintln!(
+        "voice transcode failed for {}: {:?}",
+        cached.display(),
+        out.map(|output| output.stderr)
+            .map(|error| String::from_utf8_lossy(&error).into_owned())
+    );
+    Some(cached.to_path_buf())
 }
 
 pub fn is_image(path: &std::path::Path) -> bool {

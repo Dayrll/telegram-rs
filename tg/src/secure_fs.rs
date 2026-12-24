@@ -95,6 +95,11 @@ impl AtomicFile {
         self.file.write_all(bytes)
     }
 
+    /// Temporary sibling path, for external tools that must write by name.
+    pub fn path(&self) -> &Path {
+        &self.temp_path
+    }
+
     pub fn commit(mut self) -> io::Result<()> {
         self.file.sync_all()?;
         fs::rename(&self.temp_path, &self.destination)?;
