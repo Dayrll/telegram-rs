@@ -2374,6 +2374,8 @@ impl State {
             return;
         }
         self.topic_selected = root;
+        self.scroll_offset = 0.0;
+        self.scroll_target = None;
         self.apply_topic_filter();
         // A topic's posts may lie beyond the loaded chat-history slice, in
         // which case filtering it yields nothing. Fetch the thread on demand
@@ -2960,6 +2962,8 @@ impl State {
         self.voice_sim_started = None;
         self.open_chat = Some(id);
         self.messages.clear();
+        self.scroll_offset = 0.0;
+        self.scroll_target = None;
         self.typing = false;
         self.loading = true;
         self.chat_title.clear();
@@ -3008,6 +3012,8 @@ impl State {
         self.open_chat = None;
         self.composer.clear();
         self.messages.clear();
+        self.scroll_offset = 0.0;
+        self.scroll_target = None;
         self.typing = false;
         self.editing = None;
         self.context_menu = None;
@@ -4171,8 +4177,12 @@ mod tests {
     fn opening_a_chat_clears_messages_and_is_loading() {
         let (mut state, mut req_rx) = demo_state();
         state.typing = true;
+        state.scroll_offset = 900.0;
+        state.scroll_target = Some(500.0);
         state.open_chat(7);
         assert!(!state.typing, "typing belongs to the previous chat");
+        assert_eq!(state.scroll_offset, 0.0);
+        assert_eq!(state.scroll_target, None);
         // The good, so a regression like "click a chat → stuck on 'No
         // messages yet'" is caught: the chat is flagged as loading.
         assert_eq!(state.open_chat, Some(7));
