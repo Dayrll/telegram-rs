@@ -2778,9 +2778,11 @@ async fn serve(
             tokio::time::timeout(std::time::Duration::from_millis(200), updates.next()).await
         {
             if started.elapsed() >= grace {
+                // Startup grace suppresses only desktop notifications; every
+                // update must still reach state or reconnect history is lost.
                 // A message for a chat that is *not* open rings a desktop
                 // notification.
-                if let Update::NewMessage(ref msg) = update {
+                if let Update::NewMessage(msg) = &update {
                     if let Some(peer) = msg.peer() {
                         let Some(cid) = peer.id().bot_api_dialog_id() else {
                             continue;
@@ -2800,8 +2802,8 @@ async fn serve(
                         }
                     }
                 }
-                handle_update(ui_tx, update, peers);
             }
+            handle_update(ui_tx, update, peers);
         }
     }
 
