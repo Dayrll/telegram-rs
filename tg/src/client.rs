@@ -236,7 +236,6 @@ impl Telegram {
             .map(|m| message_info(&m))
             .collect();
         infos.sort_by_key(|m| m.id);
-        infos.reverse();
         Ok(infos)
     }
 
