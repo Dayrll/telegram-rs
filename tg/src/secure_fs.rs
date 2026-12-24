@@ -103,6 +103,7 @@ impl AtomicFile {
     pub fn commit(mut self) -> io::Result<()> {
         self.file.sync_all()?;
         fs::rename(&self.temp_path, &self.destination)?;
+        sync_parent(&self.destination)?;
         self.committed = true;
         Ok(())
     }
@@ -111,6 +112,7 @@ impl AtomicFile {
     pub fn commit_to(mut self, destination: &Path) -> io::Result<()> {
         self.file.sync_all()?;
         fs::rename(&self.temp_path, destination)?;
+        sync_parent(destination)?;
         self.committed = true;
         Ok(())
     }
@@ -137,6 +139,22 @@ pub fn read_magic_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(4);
     File::open(path)?.take(4).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(parent)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 fn private_open_options() -> OpenOptions {
