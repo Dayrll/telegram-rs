@@ -506,10 +506,13 @@ pub enum UiMessage {
     AvatarReady { chat_id: i64, path: Option<String> },
     /// Detailed info of a chat arrived (info panel).
     ChatInfo(ChatDetail),
-    /// The member list of the open group/channel arrived.
-    Participants(Vec<ParticipantRow>),
-    /// A member was removed from the open chat server-side.
-    ParticipantKicked { user_id: i64 },
+    /// A group/channel member list arrived.
+    Participants {
+        chat_id: i64,
+        rows: Vec<ParticipantRow>,
+    },
+    /// A member was removed from a chat server-side.
+    ParticipantKicked { chat_id: i64, user_id: i64 },
     /// Some messages were deleted live in `chat_id`.
     MessageDeleted { chat_id: i64, ids: Vec<i32> },
     /// The open chat's pinned message changed (`None` = no pin left).

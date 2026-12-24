@@ -1302,10 +1302,8 @@ impl State {
                     self.chat_info = Some(detail);
                 }
             }
-            UiMessage::Participants(rows) => {
-                // The payload carries no chat id; members are only requested
-                // while the panel is open on the current chat.
-                if self.info_open {
+            UiMessage::Participants { chat_id, rows } => {
+                if self.open_chat == Some(chat_id) && self.info_open {
                     if let Some(k) = self.kick_confirm {
                         if !rows.iter().any(|p| p.id == k) {
                             self.kick_confirm = None;
@@ -1314,10 +1312,12 @@ impl State {
                     self.participants = rows;
                 }
             }
-            UiMessage::ParticipantKicked { user_id } => {
-                self.participants.retain(|p| p.id != user_id);
-                if self.kick_confirm == Some(user_id) {
-                    self.kick_confirm = None;
+            UiMessage::ParticipantKicked { chat_id, user_id } => {
+                if self.open_chat == Some(chat_id) {
+                    self.participants.retain(|p| p.id != user_id);
+                    if self.kick_confirm == Some(user_id) {
+                        self.kick_confirm = None;
+                    }
                 }
             }
             UiMessage::MemberUpdated { chat_id, user_id } => {
@@ -4293,20 +4293,23 @@ mod tests {
     fn participants_kick_flow_with_inline_confirmation() {
         let (mut state, mut req_rx) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![
-            crate::bridge::ParticipantRow {
-                id: 2001,
-                name: "Camille".into(),
-                username: None,
-                role: crate::bridge::ParticipantRole::Creator,
-            },
-            crate::bridge::ParticipantRow {
-                id: 2002,
-                name: "Léo".into(),
-                username: None,
-                role: crate::bridge::ParticipantRole::Member,
-            },
-        ]));
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![
+                crate::bridge::ParticipantRow {
+                    id: 2001,
+                    name: "Camille".into(),
+                    username: None,
+                    role: crate::bridge::ParticipantRole::Creator,
+                },
+                crate::bridge::ParticipantRow {
+                    id: 2002,
+                    name: "Léo".into(),
+                    username: None,
+                    role: crate::bridge::ParticipantRole::Member,
+                },
+            ],
+        });
         assert_eq!(state.participants.len(), 2);
 
         // Click "remove" → arms the confirmation, no request yet.
@@ -4330,7 +4333,10 @@ mod tests {
         assert_eq!(state.participants.len(), 2);
 
         // Echo removes the row and clears the confirmation.
-        state.on_message(UiMessage::ParticipantKicked { user_id: 2002 });
+        state.on_message(UiMessage::ParticipantKicked {
+            chat_id: 42,
+            user_id: 2002,
+        });
         assert_eq!(state.participants.len(), 1);
         assert_eq!(state.kick_confirm, None);
 
@@ -4371,11 +4377,14 @@ mod tests {
     fn admin_menu_hidden_on_owner_and_self() {
         let (mut state, _) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![
-            part(2001, crate::bridge::ParticipantRole::Creator),
-            part(2002, crate::bridge::ParticipantRole::Member),
-            part(2003, crate::bridge::ParticipantRole::Admin),
-        ]));
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![
+                part(2001, crate::bridge::ParticipantRole::Creator),
+                part(2002, crate::bridge::ParticipantRole::Member),
+                part(2003, crate::bridge::ParticipantRole::Admin),
+            ],
+        });
 
         state.admin_open_menu(2001);
         assert_eq!(state.admin_menu, None, "the owner gets no menu");
@@ -4398,10 +4407,13 @@ mod tests {
     fn admin_promote_and_demote_fire_immediately() {
         let (mut state, mut req_rx) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![
-            part(2002, crate::bridge::ParticipantRole::Member),
-            part(2003, crate::bridge::ParticipantRole::Admin),
-        ]));
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![
+                part(2002, crate::bridge::ParticipantRole::Member),
+                part(2003, crate::bridge::ParticipantRole::Admin),
+            ],
+        });
 
         state.admin_open_menu(2002);
         state.admin_action(2002, AdminAction::Promote);
@@ -4435,10 +4447,10 @@ mod tests {
     fn admin_ban_and_remove_go_through_inline_confirmation() {
         let (mut state, mut req_rx) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![part(
-            2002,
-            crate::bridge::ParticipantRole::Member,
-        )]));
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![part(2002, crate::bridge::ParticipantRole::Member)],
+        });
         drain(&mut req_rx);
 
         // Ban arms the confirmation; nothing is sent yet.
@@ -4516,10 +4528,10 @@ mod tests {
     fn escape_closes_admin_menu_before_the_info_panel() {
         let (mut state, _) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![part(
-            2002,
-            crate::bridge::ParticipantRole::Member,
-        )]));
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![part(2002, crate::bridge::ParticipantRole::Member)],
+        });
         state.admin_open_menu(2002);
 
         state.escape();
@@ -4723,14 +4735,15 @@ mod tests {
         let (mut state, _) = demo_state();
         state.open_info();
         state.on_message(UiMessage::ChatInfo(group_detail(42)));
-        state.on_message(UiMessage::Participants(vec![
-            crate::bridge::ParticipantRow {
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![crate::bridge::ParticipantRow {
                 id: 2001,
                 name: "Camille".into(),
                 username: None,
                 role: crate::bridge::ParticipantRole::Creator,
-            },
-        ]));
+            }],
+        });
         state.kick(2001);
         assert!(state.info_open && !state.participants.is_empty());
         assert!(!state.muted);
@@ -4750,14 +4763,15 @@ mod tests {
     fn escape_closes_kick_confirm_then_info_panel() {
         let (mut state, _) = demo_state();
         state.open_info();
-        state.on_message(UiMessage::Participants(vec![
-            crate::bridge::ParticipantRow {
+        state.on_message(UiMessage::Participants {
+            chat_id: 42,
+            rows: vec![crate::bridge::ParticipantRow {
                 id: 2001,
                 name: "Camille".into(),
                 username: None,
                 role: crate::bridge::ParticipantRole::Creator,
-            },
-        ]));
+            }],
+        });
         state.kick(2001);
 
         // First Escape cancels only the inline confirmation.
