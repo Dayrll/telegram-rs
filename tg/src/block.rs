@@ -18,25 +18,33 @@ impl Telegram {
     /// Blocks the user behind `peer_ref` (`messages.block`): they can no
     /// longer message you, see your online status, or add you to groups.
     pub async fn block_user(&self, peer_ref: &PeerRef) -> Result<()> {
-        self.client()
+        let result = self
+            .client()
             .invoke(&grammers_client::tl::functions::contacts::Block {
                 id: (*peer_ref).into(),
                 my_stories_from: false,
             })
             .await
             .context("blocking user")?;
+        if matches!(result, grammers_client::tl::enums::Bool::False) {
+            anyhow::bail!("blocking user was rejected");
+        }
         Ok(())
     }
 
     /// Lifts a block on `peer_ref` (`messages.unblock`).
     pub async fn unblock_user(&self, peer_ref: &PeerRef) -> Result<()> {
-        self.client()
+        let result = self
+            .client()
             .invoke(&grammers_client::tl::functions::contacts::Unblock {
                 id: (*peer_ref).into(),
                 my_stories_from: false,
             })
             .await
             .context("unblocking user")?;
+        if matches!(result, grammers_client::tl::enums::Bool::False) {
+            anyhow::bail!("unblocking user was rejected");
+        }
         Ok(())
     }
 }
