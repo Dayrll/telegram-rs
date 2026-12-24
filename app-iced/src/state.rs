@@ -1263,13 +1263,6 @@ impl State {
                 if let Some(row) = self.dialogs.iter_mut().find(|r| r.id == id) {
                     row.unread = 0;
                 }
-                if self.open_chat == Some(id) {
-                    for m in &mut self.messages {
-                        if m.out {
-                            m.read = true;
-                        }
-                    }
-                }
             }
             UiMessage::OutboxRead { chat_id, max_id } => {
                 if self.open_chat == Some(chat_id) {
