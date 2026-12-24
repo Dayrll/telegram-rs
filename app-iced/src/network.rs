@@ -172,14 +172,15 @@ fn clear_cache_dirs() {
 }
 
 /// Deletes the on-disk MTProto session (used on logout). A missing file
-/// already counts as signed out; other I/O failures are reported but never
-/// block the UI reset.
 fn purge_session_file() {
     let path = session_path();
-    if let Err(e) = std::fs::remove_file(&path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("could not remove {}: {e}", path.display());
-        }
+/// already counts as signed out; any other failure must keep the UI signed in
+/// rather than claiming that local credentials were purged.
+fn purge_session_file(paths: &AccountPaths) -> std::io::Result<()> {
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1808,6 +1809,12 @@ async fn serve_demo(
                     demo_qr_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     purge_session_file();
                     clear_cache_dirs();
+                    if let Err(error) = purge_session_file(paths) {
+                        let _ = ui_tx.send(UiMessage::Error(format!(
+                            "Could not remove the local session: {error}"
+                        )));
+                        continue;
+                    }
                     let _ = ui_tx.send(UiMessage::LoggedOut { server_error: None });
                     return;
                 }
@@ -2824,6 +2831,12 @@ async fn serve(
     tg.shutdown().await;
     purge_session_file();
     clear_cache_dirs();
+    if let Err(error) = purge_session_file(paths) {
+        let _ = ui_tx.send(UiMessage::Error(format!(
+            "Could not remove the local session: {error}"
+        )));
+        return;
+    }
     let _ = ui_tx.send(UiMessage::LoggedOut { server_error });
 }
 
