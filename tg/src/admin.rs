@@ -91,36 +91,19 @@ fn input_user(user_id: i64) -> tl::enums::InputUser {
 }
 
 impl Telegram {
-    /// Grants every admin right to `user_id` (`channels.editAdmin`, all
-    /// flags set). Channels/supergroups only.
-    pub async fn promote_admin(&self, channel: &PeerRef, user_id: i64) -> Result<()> {
+    /// Grants (`admin = true`) or revokes every admin right on `user_id`
+    /// (`channels.editAdmin`). Channels/supergroups only.
+    pub async fn set_admin(&self, channel: &PeerRef, user_id: i64, admin: bool) -> Result<()> {
         let res = self
             .client()
             .invoke(&tl::functions::channels::EditAdmin {
                 channel: (*channel).into(),
                 user_id: input_user(user_id),
-                admin_rights: admin_rights(true),
+                admin_rights: admin_rights(admin),
                 rank: Some(String::new()),
             })
             .await
-            .context("promoting to admin")?;
-        let _: tl::enums::Updates = res;
-        Ok(())
-    }
-
-    /// Revokes every admin right from `user_id` (`channels.editAdmin`, all
-    /// flags cleared). Channels/supergroups only.
-    pub async fn demote_admin(&self, channel: &PeerRef, user_id: i64) -> Result<()> {
-        let res = self
-            .client()
-            .invoke(&tl::functions::channels::EditAdmin {
-                channel: (*channel).into(),
-                user_id: input_user(user_id),
-                admin_rights: admin_rights(false),
-                rank: Some(String::new()),
-            })
-            .await
-            .context("demoting admin")?;
+            .context(if admin { "promoting to admin" } else { "demoting admin" })?;
         let _: tl::enums::Updates = res;
         Ok(())
     }

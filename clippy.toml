@@ -1,0 +1,5 @@
+# Stricter-than-default cognitive load limits for AI-written code.
+# Ratchet these down as existing large handlers are decomposed.
+cognitive-complexity-threshold = 30
+too-many-lines-threshold = 250
+too-many-arguments-threshold = 8

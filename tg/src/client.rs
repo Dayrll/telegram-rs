@@ -2,10 +2,12 @@
 //!
 //! Authentication flows live in the sibling [`crate::auth`] module.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use grammers_client::media::{Downloadable, Media, Photo, PhotoSize};
+use grammers_client::message::Message;
 use grammers_client::tl;
 use grammers_client::Client;
 use grammers_mtsender::SenderPool;
@@ -87,6 +89,47 @@ impl Telegram {
             });
         }
         Ok(out)
+    }
+
+    /// Streams a downloadable payload into memory (`None` when empty).
+    async fn fetch_bytes<T: Downloadable>(&self, item: &T) -> Result<Option<Vec<u8>>> {
+        let mut it = self.client.iter_download(item);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = it.next().await? {
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((!bytes.is_empty()).then_some(bytes))
+    }
+
+    /// Streams `item` into `dir/name` via a temp file; `None` when empty.
+    async fn save_download<T: Downloadable>(
+        &self,
+        item: &T,
+        dir: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>> {
+        let Some(bytes) = self.fetch_bytes(item).await? else {
+            return Ok(None);
+        };
+        let path = dir.join(name);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(Some(path))
+    }
+
+    /// Fetches one message by id; `None` when it no longer exists.
+    async fn message_by_id(
+        &self,
+        peer_ref: &grammers_session::types::PeerRef,
+        msg_id: i32,
+    ) -> Result<Option<Message>> {
+        let msgs = self
+            .client
+            .get_messages_by_id(*peer_ref, &[msg_id])
+            .await
+            .context("fetching message")?;
+        Ok(msgs.into_iter().next().flatten())
     }
 
     /// Fetches the latest messages of a chat, in chronological order.
@@ -256,30 +299,13 @@ impl Telegram {
         if cached.exists() {
             return Ok(Some(cached));
         }
-        let msgs = self
-            .client
-            .get_messages_by_id(*peer_ref, &[msg_id])
-            .await
-            .context("fetching message")?;
-        let Some(Some(msg)) = msgs.into_iter().next() else {
+        let Some(msg) = self.message_by_id(peer_ref, msg_id).await? else {
             return Ok(None);
         };
         let Some(size) = media_downloadable(msg.media().as_ref()) else {
             return Ok(None);
         };
-        let mut it = self.client.iter_download(&size);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let path = dir.join(format!("{msg_id}.jpg"));
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(Some(path))
+        self.save_download(&size, dir, &format!("{msg_id}.jpg")).await
     }
 
     /// Marks all messages in a chat as read (server side).
@@ -466,12 +492,7 @@ impl Telegram {
         dir: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>> {
         std::fs::create_dir_all(dir)?;
-        let msgs = self
-            .client
-            .get_messages_by_id(*peer_ref, &[msg_id])
-            .await
-            .context("fetching message")?;
-        let Some(Some(msg)) = msgs.into_iter().next() else {
+        let Some(msg) = self.message_by_id(peer_ref, msg_id).await? else {
             return Ok(None);
         };
         let Some(Media::Document(doc)) = msg.media().clone() else {
@@ -482,20 +503,14 @@ impl Telegram {
         // avoid path traversal when building the cache path.
         let safe_name = raw_name.rsplit(['/', '\\']).next().unwrap_or("file");
         let cached = dir.join(format!("{msg_id}_{safe_name}"));
-        if cached.exists() {
-            return Ok(transcode_ogg_for_playback(&cached));
+        if !cached.exists() {
+            let Some(bytes) = self.fetch_bytes(&doc).await? else {
+                return Ok(None);
+            };
+            let tmp = dir.join(format!("{msg_id}.tmp"));
+            std::fs::write(&tmp, &bytes)?;
+            std::fs::rename(&tmp, &cached)?;
         }
-        let mut it = self.client.iter_download(&doc);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let tmp = dir.join(format!("{msg_id}.tmp"));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &cached)?;
         Ok(transcode_ogg_for_playback(&cached))
     }
 
@@ -513,12 +528,7 @@ impl Telegram {
         if cached.exists() {
             return Ok(Some(cached));
         }
-        let msgs = self
-            .client
-            .get_messages_by_id(*peer_ref, &[msg_id])
-            .await
-            .context("fetching message")?;
-        let Some(Some(msg)) = msgs.into_iter().next() else {
+        let Some(msg) = self.message_by_id(peer_ref, msg_id).await? else {
             return Ok(None);
         };
         let media = msg.media();
@@ -535,18 +545,7 @@ impl Telegram {
         ) {
             return Ok(None);
         }
-        let mut it = self.client.iter_download(doc);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let tmp = dir.join(format!("{msg_id}.tmp"));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &cached)?;
-        Ok(Some(cached))
+        self.save_download(doc, dir, &format!("{msg_id}.webp")).await
     }
 
     /// Sends an existing sticker (by its document id + access hash) to a chat,
@@ -618,11 +617,9 @@ impl Telegram {
             )
         };
         for size in ["s", ""] {
-            let mut it = self.client.iter_download(&RawPhoto(location_for(size)));
-            let mut bytes = Vec::new();
-            while let Some(chunk) = it.next().await? {
-                bytes.extend_from_slice(&chunk);
-            }
+            let Some(bytes) = self.fetch_bytes(&RawPhoto(location_for(size))).await? else {
+                continue;
+            };
             if !Self::decodable_image(&bytes) {
                 continue;
             }
@@ -923,14 +920,9 @@ impl Telegram {
                 thumb_size: size.r#type.clone(),
             },
         );
-        let mut it = self.client.iter_download(&RawPhoto(location));
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
+        let Some(bytes) = self.fetch_bytes(&RawPhoto(location)).await? else {
             return Ok(None);
-        }
+        };
         let tmp = cached.with_extension("tmp");
         std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, &cached)?;
@@ -1431,14 +1423,9 @@ impl Telegram {
                 photo_id,
             },
         );
-        let mut it = self.client.iter_download(&RawPhoto(location));
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.is_empty() {
+        let Some(bytes) = self.fetch_bytes(&RawPhoto(location)).await? else {
             return Ok(false);
-        }
+        };
         let tmp = cached.with_extension("tmp");
         std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, cached)?;
@@ -1508,7 +1495,7 @@ fn reactions_of(msg: &grammers_client::message::Message) -> Vec<ReactionInfo> {
                 tl::enums::Reaction::Emoji(e) => Some(ReactionInfo {
                     emoji: e.emoticon.clone(),
                     count: c.count as u32,
-                    mine: c.chosen_order.is_some(),
+                    chosen: c.chosen_order.is_some(),
                 }),
                 _ => None,
             },

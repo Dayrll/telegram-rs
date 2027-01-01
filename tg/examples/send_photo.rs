@@ -65,8 +65,10 @@ async fn main() -> anyhow::Result<()> {
     let media = grammers_client::tl::enums::InputMedia::UploadedPhoto(
         grammers_client::tl::types::InputMediaUploadedPhoto {
             spoiler: false,
+            live_photo: false,
             file: uploaded.raw,
             stickers: None,
+            video: None,
             ttl_seconds: None,
         },
     );

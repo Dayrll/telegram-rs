@@ -9,6 +9,7 @@
 
 pub mod audio;
 pub mod bridge;
+mod demo;
 pub mod emoji;
 pub mod icons;
 pub mod network;
@@ -725,8 +726,8 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
         Message::OpenCreateMenu => state.toggle_create_menu(),
         Message::CreateGroup => state.open_create(state::CreateKind::Group),
         Message::CreateChannel => state.open_create(state::CreateKind::Channel),
-        Message::CreateTitleChanged(t) => state.create_title = t,
-        Message::CreateAboutChanged(a) => state.create_about = a,
+        Message::CreateTitleChanged(t) => state.create_set_title(t),
+        Message::CreateAboutChanged(a) => state.create_set_about(a),
         Message::ToggleMember(idx) => state.toggle_member(idx),
         Message::SubmitCreate => state.submit_create(),
         Message::CancelCreate => state.cancel_create(),
@@ -747,7 +748,7 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
         Message::ToggleSchedulePopup => state.toggle_schedule_popup(),
         Message::Schedule(ts) => state.set_schedule(ts),
         Message::ToggleScheduleCustom => state.toggle_schedule_custom(),
-        Message::ScheduleCustomInput(s) => state.schedule_custom_input = s,
+        Message::ScheduleCustomInput(s) => state.schedule_custom_input(s),
         Message::ScheduleCustomSubmit => state.schedule_custom_submit(),
         Message::SetPrivacy { key, preset } => state.select_privacy(key, preset),
         Message::CopyUsername => {
@@ -850,8 +851,10 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
             if cached {
                 state.voice_click(chat_id, msg_id, &path);
             } else {
-                // Not downloaded yet: fetch it, then DocReady auto-plays.
-                let _ = state.req_tx.send(Request::DownloadDoc { chat_id, msg_id });
+                // Not downloaded yet: fetch it, then completion auto-plays.
+                let _ = state
+                    .req_tx
+                    .send(Request::DownloadMedia(bridge::DownloadTarget::Doc { chat_id, msg_id }));
             }
         }
         Message::VoiceTick => state.on_voice_tick(),
@@ -1482,7 +1485,10 @@ pub fn chat_view(state: &State) -> Element<'_> {
     } else {
         horizontal_spacer()
     };
-    let fwd_layer: Element<'_> = if state.forward_pick.is_some() {
+    let fwd_layer: Element<'_> = if matches!(
+        state.row_overlay,
+        Some(state::RowOverlay::ForwardPick { .. })
+    ) {
         forward_layer(state)
     } else {
         horizontal_spacer()
@@ -2110,12 +2116,10 @@ fn list_pane(state: &State) -> Element<'_> {
 
     // Floating overlays anchored under the header (iced has no absolute
     // positioning; a stack layer with top padding is the closest match).
-    if state.create_menu_open {
-        iced::widget::stack![pane, create_menu_layer()].into()
-    } else if state.row_menu.is_some() {
-        iced::widget::stack![pane, row_menu_layer(state)].into()
-    } else {
-        pane
+    match state.list_ui {
+        state::ListUi::CreateMenu => iced::widget::stack![pane, create_menu_layer()].into(),
+        state::ListUi::RowMenu(_) => iced::widget::stack![pane, row_menu_layer(state)].into(),
+        _ => pane,
     }
 }
 
@@ -2148,7 +2152,7 @@ fn create_menu_layer() -> Element<'static> {
 /// The chat-row mini menu (Leave / Delete), floated under the header on the
 /// right side of the list pane.
 fn row_menu_layer(state: &State) -> Element<'static> {
-    let Some(id) = state.row_menu else {
+    let state::ListUi::RowMenu(id) = state.list_ui else {
         return horizontal_spacer();
     };
     let menu = container(
@@ -2675,9 +2679,13 @@ fn member_row(state: &State, p: &bridge::ParticipantRow) -> Element<'static> {
     let name = p.name.clone();
     let is_self = state.admin_self_id == Some(p.id);
     let untouchable = is_self || p.role == bridge::ParticipantRole::Creator;
-    let kick_confirming = state.kick_confirm == Some(p.id);
-    let admin_confirm = state.admin_confirm.is_some_and(|(_, u)| u == p.id);
-    let menu_open = state.admin_menu == Some(p.id);
+    let popup = state.member_popup;
+    let kick_confirming = popup == Some(state::MemberPopup::Kick(p.id));
+    let admin_confirm = matches!(
+        popup,
+        Some(state::MemberPopup::AdminConfirm { user_id, .. }) if user_id == p.id
+    );
+    let menu_open = popup == Some(state::MemberPopup::AdminMenu(p.id));
 
     let trailing: Element<'static> = if kick_confirming {
         row![
@@ -2750,7 +2758,8 @@ fn member_row(state: &State, p: &bridge::ParticipantRow) -> Element<'static> {
     .style(|_theme, status| row_style(_theme, status, false));
     // An open admin menu makes the row left-click a click-outside dismissal;
     // right-click (re)opens the menu, mirroring the chat-list rows.
-    let row_button = if state.admin_menu.is_some() {
+    let menu_open_state = matches!(state.member_popup, Some(state::MemberPopup::AdminMenu(_)));
+    let row_button = if menu_open_state {
         row_button.on_press(Message::CloseOverlays)
     } else {
         row_button
@@ -3006,7 +3015,7 @@ fn forward_layer<'a>(state: &'a State) -> Element<'a> {
 /// Centered modal creating a group or channel: title (+ description for
 /// channels), checkable member list for groups, Create/Cancel buttons.
 fn create_layer<'a>(state: &'a State) -> Element<'a> {
-    let Some(kind) = state.create_dialog else {
+    let Some((kind, title_text, about_text, members)) = state.create_dialog() else {
         return horizontal_spacer();
     };
     let title = match kind {
@@ -3014,7 +3023,7 @@ fn create_layer<'a>(state: &'a State) -> Element<'a> {
         state::CreateKind::Channel => "New Channel",
     };
 
-    let title_field = text_input("Title", &state.create_title)
+    let title_field = text_input("Title", title_text)
         .on_input(Message::CreateTitleChanged)
         .on_submit(Message::SubmitCreate)
         .padding(12)
@@ -3041,7 +3050,7 @@ fn create_layer<'a>(state: &'a State) -> Element<'a> {
     .spacing(12);
 
     if kind == state::CreateKind::Channel {
-        let about_field = text_input("Description", &state.create_about)
+        let about_field = text_input("Description", about_text)
             .on_input(Message::CreateAboutChanged)
             .on_submit(Message::SubmitCreate)
             .padding(12)
@@ -3054,21 +3063,21 @@ fn create_layer<'a>(state: &'a State) -> Element<'a> {
         );
     } else {
         // Groups: pick the initial members from the known contacts.
-        let mut members = column![text("Members")
+        let mut member_list = column![text("Members")
             .size(theme::font::TIMESTAMP)
             .color(rgb(theme::TEXT_SECONDARY()))]
         .spacing(2);
-        for (i, (_, name, on)) in state.member_pick.iter().enumerate() {
-            let check: Element<'_> = if *on {
+        for (i, m) in members.iter().enumerate() {
+            let check: Element<'_> = if m.checked {
                 icon(Icon::Tick { read: true }, theme::ACCENT(), 16.0)
             } else {
                 horizontal_spacer()
             };
-            members = members.push(
+            member_list = member_list.push(
                 button(
                     row![
-                        avatar_circle(None, name, 28.0),
-                        text(name)
+                        avatar_circle(None, &m.name, 28.0),
+                        text(&m.name)
                             .size(theme::font::MESSAGE)
                             .color(rgb(theme::TEXT_PRIMARY()))
                             .wrapping(iced::widget::text::Wrapping::None),
@@ -3085,7 +3094,7 @@ fn create_layer<'a>(state: &'a State) -> Element<'a> {
             );
         }
         card = card.push(
-            container(scrollable(members).height(Length::Fill))
+            container(scrollable(member_list).height(Length::Fill))
                 .height(180.0)
                 .width(Length::Fill),
         );
@@ -3119,7 +3128,7 @@ fn create_layer<'a>(state: &'a State) -> Element<'a> {
 
 /// Centered confirmation dialog before leaving/deleting a chat.
 fn confirm_layer<'a>(state: &'a State) -> Element<'a> {
-    let Some((kind, _)) = state.confirm_leave else {
+    let state::ListUi::ConfirmLeave { kind, .. } = state.list_ui else {
         return horizontal_spacer();
     };
     let (question, action) = match kind {
@@ -3482,7 +3491,7 @@ fn composer_bar(state: &State) -> Element<'_> {
     }
     // "Send at" popover with quick presets, plus a chip showing an active
     // schedule (both sit above the input bar).
-    if state.schedule_popup {
+    if let state::ScheduleUi::Presets | state::ScheduleUi::Custom { .. } = &state.schedule_ui {
         let mut opts = column![].spacing(4).width(Length::Fill);
         for (label, ts) in state.schedule_presets() {
             opts = opts.push(
@@ -3495,7 +3504,7 @@ fn composer_bar(state: &State) -> Element<'_> {
         // Toggle for the custom date/time editor.
         opts = opts.push(
             button(
-                text(if state.schedule_custom_edit {
+                text(if matches!(state.schedule_ui, state::ScheduleUi::Custom { .. }) {
                     "Cancel custom…"
                 } else {
                     "Custom date & time…"
@@ -3509,9 +3518,9 @@ fn composer_bar(state: &State) -> Element<'_> {
             .padding([6, 10]),
         );
         // Inline custom date/time editor (YYYY-MM-DD HH:MM, interpreted UTC).
-        if state.schedule_custom_edit {
+        if let state::ScheduleUi::Custom { input } = &state.schedule_ui {
             let custom_row: Element<'_> = row![
-                text_input("YYYY-MM-DD HH:MM", &state.schedule_custom_input)
+                text_input("YYYY-MM-DD HH:MM", input)
                     .on_input(Message::ScheduleCustomInput)
                     .on_submit(Message::ScheduleCustomSubmit)
                     .size(theme::font::TIMESTAMP)
@@ -3961,7 +3970,6 @@ fn message_row<'a>(
         )
         .width(Length::Fixed(bubble_w.max(60.0)))
         .clip(true)
-        .into()
     };
 
     let wrapped = mouse_area(if m.out {
@@ -4450,61 +4458,38 @@ fn menu_item<'a>(msg: Message, ic: Icon, label: &'a str, destructive: bool) -> E
     .into()
 }
 
+/// Entries of the open context menu, in display order.
+fn context_menu_entries(state: &State) -> Vec<(Message, Icon, &'static str, bool)> {
+    let can_edit = state.context_can_edit();
+    let has_text = state.context_message().is_some_and(|m| !m.text.is_empty());
+    let pin = if state.context_row_pinned() { "Unpin" } else { "Pin" };
+    let mut items = vec![
+        (Message::ContextReply, Icon::Reply, "Reply", false),
+        (Message::ContextReact, Icon::Smile, "React", false),
+        (Message::ContextForward, Icon::Forward, "Forward", false),
+        (Message::ContextPin, Icon::Pin, pin, false),
+    ];
+    if can_edit {
+        items.push((Message::ContextEdit, Icon::Edit, "Edit", false));
+    }
+    if has_text {
+        items.push((Message::ContextCopy, Icon::Copy, "Copy", false));
+    }
+    if can_edit {
+        items.push((Message::ContextDelete, Icon::Trash, "Delete", true));
+    }
+    items
+}
+
 /// The right-click context menu, rendered inline right under the message
 /// that raised it instead of an absolute overlay: floating a menu at the
 /// clicked coordinates isn't available in iced, so anchoring it to the row
 /// is the closest faithful behaviour. Reply/forward apply to any message;
 /// edit stays restricted to the user's own text messages.
 fn context_menu_bar(state: &State) -> Element<'static> {
-    let can_edit = state.context_can_edit();
-    let has_text = state
-        .context_menu
-        .and_then(|c| state.messages.get(c.row))
-        .is_some_and(|m| !m.text.is_empty());
-
     let mut items = column![].spacing(2);
-    items = items.push(menu_item(
-        Message::ContextReply,
-        Icon::Reply,
-        "Reply",
-        false,
-    ));
-    items = items.push(menu_item(
-        Message::ContextReact,
-        Icon::Smile,
-        "React",
-        false,
-    ));
-    items = items.push(menu_item(
-        Message::ContextForward,
-        Icon::Forward,
-        "Forward",
-        false,
-    ));
-    let pinned_label = if state.context_row_pinned() {
-        "Unpin"
-    } else {
-        "Pin"
-    };
-    items = items.push(menu_item(
-        Message::ContextPin,
-        Icon::Pin,
-        pinned_label,
-        false,
-    ));
-    if can_edit {
-        items = items.push(menu_item(Message::ContextEdit, Icon::Edit, "Edit", false));
-    }
-    if has_text {
-        items = items.push(menu_item(Message::ContextCopy, Icon::Copy, "Copy", false));
-    }
-    if can_edit {
-        items = items.push(menu_item(
-            Message::ContextDelete,
-            Icon::Trash,
-            "Delete",
-            true,
-        ));
+    for (msg, ic, label, destructive) in context_menu_entries(state) {
+        items = items.push(menu_item(msg, ic, label, destructive));
     }
 
     let menu_el = container(items)
@@ -4611,20 +4596,10 @@ const LIST_OVERSCAN: usize = 16;
 /// the viewport bottom (hard to read, no separation from the composer).
 const LIST_BOTTOM_PAD: f32 = 28.0;
 
-/// Number of items the open context menu shows.
-fn context_menu_items(state: &State) -> usize {
-    let can_edit = state.context_can_edit();
-    let has_text = state
-        .context_menu
-        .and_then(|c| state.messages.get(c.row))
-        .is_some_and(|m| !m.text.is_empty());
-    4 + usize::from(can_edit) + usize::from(has_text) + usize::from(can_edit)
-}
-
 /// Rendered height of the open context menu (items + spacing + padding) —
 /// used to clamp the overlay position inside the content area.
 fn context_menu_h(state: &State) -> f32 {
-    let n = context_menu_items(state) as f32;
+    let n = context_menu_entries(state).len() as f32;
     CONTEXT_ITEM_H * n + (n - 1.0).max(0.0) * 2.0 + 2.0 * CONTEXT_MENU_PAD
 }
 
@@ -4746,10 +4721,18 @@ pub fn messages_list(state: &State, pane_w: f32, view_h: f32) -> Element<'_> {
     // Reaction strip as a floating overlay first (it replaces the context
     // menu when opened from it, so at most one overlay is ever shown): a
     // `stack` layer anchored under the target row, like the context menu.
-    let content = if let Some(react_row) = state.react_row {
+    let react_strip = match state.row_overlay {
+        Some(state::RowOverlay::ReactStrip { row, picker }) => Some((row, picker)),
+        _ => None,
+    };
+    let context_row = match state.row_overlay {
+        Some(state::RowOverlay::ContextMenu { row }) => Some(row),
+        _ => None,
+    };
+    let content = if let Some((react_row, react_picker)) = react_strip {
         let row = react_row.min(n.saturating_sub(1));
         // The expanded "+" picker grid is much taller than the quick pill.
-        let strip_h = if state.react_picker {
+        let strip_h = if react_picker {
             REACT_PICKER_H
         } else {
             REACT_STRIP_H
@@ -4773,7 +4756,7 @@ pub fn messages_list(state: &State, pane_w: f32, view_h: f32) -> Element<'_> {
         let m = &state.messages[row];
         let x = 8.0;
         let layer = mouse_area(
-            container(reaction_strip(state.react_picker))
+            container(reaction_strip(react_picker))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(if m.out {
@@ -4797,8 +4780,8 @@ pub fn messages_list(state: &State, pane_w: f32, view_h: f32) -> Element<'_> {
     // participates in the column layout — opening it must not push the
     // messages down. It floats even if its row is currently virtualized out
     // (`tops` covers every row).
-    } else if let Some(menu) = state.context_menu {
-        let row = menu.row.min(n.saturating_sub(1));
+    } else if let Some(row) = context_row {
+        let row = row.min(n.saturating_sub(1));
         // Position in VIEWPORT space: the menu must stay on screen, so the
         // flip compares against the visible height (not the content tail —
         // comparing against it made menus near the list bottom open off-screen).
@@ -5461,12 +5444,11 @@ mod tests {
         // Ellipsis-only decorations stay plain.
         assert!(line_spans("…").is_none());
         // Emoji in a preview split into text/emoji/text spans.
-        use iced::font::Font;
         let spans = line_spans("Great! see you tomorrow 👋").unwrap();
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].text, "Great! see you tomorrow ");
         assert_eq!(spans[1].text, "👋");
-        assert_eq!(spans[1].font, Some(Font::with_name("Noto Color Emoji")));
+        assert_eq!(spans[1].font, Some(emoji_font()));
     }
 
     #[test]
@@ -5477,12 +5459,11 @@ mod tests {
 
     #[test]
     fn body_spans_emoji_get_emoji_font() {
-        use iced::font::Font;
         let spans = body_spans("Salut 👋 !", &[]).unwrap();
         assert_eq!(spans.len(), 3);
         assert_eq!(spans[0].text, "Salut ");
         assert_eq!(spans[1].text, "👋");
-        assert_eq!(spans[1].font, Some(Font::with_name("Noto Color Emoji")));
+        assert_eq!(spans[1].font, Some(emoji_font()));
         assert_eq!(spans[2].text, " !");
         // Emoji + link in one message: both treatments compose.
         let spans = body_spans("docs 👉 https://doc.rust-lang.org", &[]).unwrap();

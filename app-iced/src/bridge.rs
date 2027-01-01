@@ -1,6 +1,6 @@
 //! Types exchanged between the Iced UI and the network runtime (tokio).
-//! Duplicated from the custom `ui` crate so `app-iced` is fully independent
-//! of the winit/softbuffer renderer it is meant to replace.
+//! Shared domain types are re-exported directly from `tg::model` rather than
+//! mirrored and converted field-by-field.
 
 /// A single chat row (list pane).
 #[derive(Debug, Clone)]
@@ -61,16 +61,13 @@ pub enum DocKind {
     },
 }
 
-/// One `code`/`pre` formatting span carried by a message, precomputed to
-/// byte offsets so the UI can slice the UTF-8 `text` directly.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodeSpan {
-    /// Byte range `[start, end)` into `MsgRow::text`.
-    pub start: usize,
-    pub end: usize,
-    /// `Some(language)` for a `pre` (block) entity, `None` for inline `code`.
-    pub block: Option<String>,
-}
+pub use tg::model::{
+    ChatDetail, ChatKind, CodeEntity as CodeSpan, ParticipantRole, ParticipantRow,
+    ReactionInfo as ReactionChip,
+};
+pub type TopicRow = tg::model::TopicInfo;
+pub type MyProfile = tg::model::SelfProfile;
+pub type SessionInfo = tg::model::AuthSession;
 
 /// A displayed message.
 #[derive(Debug, Clone)]
@@ -152,15 +149,6 @@ impl MsgRow {
     }
 }
 
-/// A single reaction on a message, enough to render and (later) toggle it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReactionChip {
-    pub emoji: String,
-    pub count: u32,
-    /// True when this reaction was given by the current account.
-    pub chosen: bool,
-}
-
 /// A single search result (in-chat or global).
 #[derive(Debug, Clone)]
 pub struct SearchHit {
@@ -172,86 +160,35 @@ pub struct SearchHit {
     pub row: MsgRow,
 }
 
-/// Kind of chat, mirrored from the `tg` crate; drives the info panel layout.
+/// One admin operation on a chat member (single source of truth shared by
+/// the UI menu, pending-confirmation state, and network request).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChatKind {
-    User,
-    Group,
-    Channel,
-    Bot,
+pub enum AdminAction {
+    Promote,
+    Demote,
+    Ban,
+    Remove,
 }
 
-/// Detailed info about a chat (right-hand info panel). Duplicated from the
-/// `tg` model like `ChatRow`/`MsgRow` so `app-iced` stays independent of the
-/// core types.
-#[derive(Debug, Clone)]
-pub struct ChatDetail {
-    pub id: i64,
-    pub title: String,
-    pub kind: ChatKind,
-    pub username: Option<String>,
-    pub bio: Option<String>,
-    pub phone: Option<String>,
-    pub members_count: Option<u32>,
-    /// True for supergroups/channels with forums (topics) enabled.
-    pub is_forum: bool,
+impl AdminAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Promote => "Promote",
+            Self::Demote => "Demote",
+            Self::Ban => "Ban",
+            Self::Remove => "Remove",
+        }
+    }
 }
 
-/// Role of a member inside a group/channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParticipantRole {
-    Creator,
-    Admin,
-    Member,
-}
-
-/// One member of a group/channel (info panel's member list).
-#[derive(Debug, Clone)]
-pub struct ParticipantRow {
-    pub id: i64,
-    pub name: String,
-    pub username: Option<String>,
-    pub role: ParticipantRole,
-}
-
-/// A forum topic of a supergroup (chips bar of forum chats). Duplicated from
-/// the `tg` model like the other bridge types.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopicRow {
-    /// Server-side topic id (same value as `root_msg_id`).
-    pub id: i64,
-    /// Id of the topic's root message — the thread anchor messages reply to.
-    pub root_msg_id: i32,
-    pub title: String,
-    /// Icon color index (Telegram's topic palette).
-    pub icon_color: i32,
-}
-
-/// The signed-in user's own profile (settings panel).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct MyProfile {
-    /// Display name ("First Last").
-    pub name: String,
-    /// Last name (`None` when unset).
-    pub last_name: Option<String>,
-    /// @username without the sigil (`None` when unset).
-    pub username: Option<String>,
-    /// Phone in international format (`+336…`), `None` when hidden.
-    pub phone: Option<String>,
-    /// Self-description ("bio"), `None` when unset.
-    pub bio: Option<String>,
-}
-
-/// One active session of the account (settings panel > Sessions).
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionInfo {
-    pub device: String,
-    pub platform: String,
-    pub country: String,
-    /// True for the device this client runs on.
-    pub current: bool,
-    /// Server-side id used to revoke this authorization.
-    pub hash: i64,
+/// Strictly-typed identity of a downloadable file, used both as the request
+/// payload, the cache-map key, and the download-completion tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DownloadTarget {
+    Photo { chat_id: i64, msg_id: i32 },
+    Doc { chat_id: i64, msg_id: i32 },
+    Sticker { chat_id: i64, msg_id: i32 },
+    StickerThumb { doc_id: i64 },
 }
 
 /// Request sent by the UI to the network.
@@ -331,10 +268,8 @@ pub enum Request {
     GetParticipants { id: i64 },
     /// Removes a member from the open group/channel.
     KickParticipant { id: i64, user_id: i64 },
-    /// Downloads a message's document into the cache.
-    DownloadDoc { chat_id: i64, msg_id: i32 },
-    /// Downloads a message's sticker image into the cache.
-    DownloadSticker { chat_id: i64, msg_id: i32 },
+    /// Downloads a message attachment or picker thumbnail into the cache.
+    DownloadMedia(DownloadTarget),
     /// Sends an existing sticker (by document reference) to a chat.
     SendSticker {
         id: i64,
@@ -372,16 +307,11 @@ pub enum Request {
     ClearCache,
     /// Logs the account out (`auth.logOut`) and purges the local session.
     LogOut,
-    /// Grants every admin right to a member of the open group/channel.
-    AdminPromote { id: i64, user_id: i64 },
-    /// Revokes every admin right from a member of the open group/channel.
-    AdminDemote { id: i64, user_id: i64 },
-    /// Bans a member forever (`kick_only=false`) or just removes them from
-    /// the group, letting them rejoin (`kick_only=true`).
-    AdminBan {
+    /// Applies a promote/demote/ban/remove operation to a chat member.
+    AdminMember {
         id: i64,
         user_id: i64,
-        kick_only: bool,
+        action: AdminAction,
     },
     /// Loads the forum topics of a chat (empty list for non-forum chats).
     GetTopics { id: i64 },
@@ -421,25 +351,7 @@ pub enum UiMessage {
     },
     /// A new message was received live (incoming, or sent from another
     /// device of the same account).
-    NewMessage {
-        chat_id: i64,
-        id: i32,
-        text: String,
-        code: Vec<CodeSpan>,
-        date: i32,
-        out: bool,
-        photo: Option<(u32, u32)>,
-        doc: Option<DocMeta>,
-        /// Sticker attachment (emoji only; the image streams in via
-        /// `StickerPathReady`).
-        sticker: Option<StickerMeta>,
-        reply_to: Option<i32>,
-        reply_to_top: Option<i32>,
-        forwarded_from: Option<String>,
-        sender_name: Option<String>,
-        sender_id: Option<i64>,
-        reactions: Vec<ReactionChip>,
-    },
+    NewMessage { chat_id: i64, row: MsgRow },
     /// A message's reactions changed (added/removed/toggled).
     MessageReactions {
         chat_id: i64,
@@ -454,27 +366,11 @@ pub enum UiMessage {
         code: Vec<CodeSpan>,
         date: i32,
     },
-    /// A photo thumbnail was downloaded (path = on-disk location).
-    PhotoReady {
-        chat_id: i64,
-        msg_id: i32,
+    /// A requested download finished (`path = None` on failure).
+    Downloaded {
+        target: DownloadTarget,
         path: Option<String>,
     },
-    /// A document was downloaded (path = on-disk location).
-    DocReady {
-        chat_id: i64,
-        msg_id: i32,
-        path: Option<String>,
-    },
-    /// A sticker image was downloaded (path = on-disk location, `None` when
-    /// the fetch failed or the sticker can't be rendered).
-    StickerPathReady {
-        chat_id: i64,
-        msg_id: i32,
-        path: Option<String>,
-    },
-    /// A picker thumbnail was downloaded (`doc_id` keys it; path = location).
-    StickerThumbReady { doc_id: i64, path: Option<String> },
     /// The installed sticker packs arrived (picker panel data).
     StickerSets(Vec<StickerSetBridge>),
     /// Search results for `query`; `id` mirrors the `Request::Search` that

@@ -19,3 +19,11 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+[workspace.lints.clippy]
+# AI-code guardrails: complexity, giant functions, and argument-list soup.
+# Thresholds live in clippy.toml; warn during ratchet burn-down.
+cognitive_complexity = "warn"
+too_many_lines = "warn"
+too_many_arguments = "warn"
+type_complexity = "warn"
+

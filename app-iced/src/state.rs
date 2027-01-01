@@ -2,9 +2,10 @@
 //! here: `update` turns `Message`s into state changes + `Request`s, exactly
 //! like the custom `ui` crate's `UiState`, so it can be unit tested headlessly.
 
+pub use crate::bridge::AdminAction;
 use crate::bridge::{
-    ChatDetail, ChatRow, DocMeta, MsgRow, MyProfile, ParticipantRow, Request, SearchHit,
-    SessionInfo, StickerMeta, StickerSetBridge, UiMessage,
+    ChatDetail, ChatRow, DocMeta, DownloadTarget, MsgRow, MyProfile, ParticipantRow, Request,
+    SearchHit, SessionInfo, StickerMeta, StickerSetBridge, UiMessage,
 };
 
 // ---------------------------------------------------------------------------
@@ -183,11 +184,15 @@ fn write_notifications_at(path: &std::path::Path, on: bool) {
     let _ = std::fs::write(path, if on { "on" } else { "off" });
 }
 
-/// Open context menu over a message (right-click / long-press).
+/// At most one message-anchored overlay is open at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ContextMenu {
-    /// Index of the message row the menu is over.
-    pub row: usize,
+pub enum RowOverlay {
+    /// Right-click action menu anchored to `row`.
+    ContextMenu { row: usize },
+    /// Floating reaction strip anchored to `row` (`picker` = "+" grid open).
+    ReactStrip { row: usize, picker: bool },
+    /// Chat picker to forward `row` to another chat.
+    ForwardPick { row: usize },
 }
 
 /// What the creation modal is currently creating.
@@ -195,6 +200,34 @@ pub struct ContextMenu {
 pub enum CreateKind {
     Group,
     Channel,
+}
+
+/// A checkable contact in the group-creation member picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberPick {
+    pub id: i64,
+    pub name: String,
+    pub checked: bool,
+}
+
+/// Chat-list / creation UI overlay: at most one open at a time.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ListUi {
+    #[default]
+    Closed,
+    /// Header "+" picker (New Group / New Channel).
+    CreateMenu,
+    /// Creation modal with its draft inputs.
+    CreateDialog {
+        kind: CreateKind,
+        title: String,
+        about: String,
+        members: Vec<MemberPick>,
+    },
+    /// Right-click mini menu over a chat row.
+    RowMenu(i64),
+    /// Leave/Delete confirmation for a chat.
+    ConfirmLeave { kind: ConfirmKind, chat_id: i64 },
 }
 
 /// Destructive chat action awaiting user confirmation.
@@ -206,27 +239,24 @@ pub enum ConfirmKind {
     Delete,
 }
 
-/// Destructive member-admin action awaiting its inline Yes/No confirmation
-/// (info panel member rows).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdminConfirm {
-    /// Ban the member forever (cannot rejoin).
-    Ban,
-    /// Remove the member from the group (may rejoin).
-    Remove,
+/// Composer "send later" popover: closed, preset list, or custom date editor.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ScheduleUi {
+    #[default]
+    Closed,
+    Presets,
+    Custom { input: String },
 }
 
-/// One admin action offered by a member row's context menu.
+/// Exclusively-open action UI on the info panel's member rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdminAction {
-    /// Grant every admin right.
-    Promote,
-    /// Revoke every admin right.
-    Demote,
-    /// Ban the member forever.
-    Ban,
-    /// Remove the member (kick only).
-    Remove,
+pub enum MemberPopup {
+    /// Inline kick confirmation armed for this member.
+    Kick(i64),
+    /// Admin context menu open on this member row.
+    AdminMenu(i64),
+    /// Destructive admin action awaiting Yes/No for this member.
+    AdminConfirm { action: AdminAction, user_id: i64 },
 }
 
 /// Menu items for a member row, as data (pure; unit-tested): the owner and
@@ -321,37 +351,18 @@ pub struct State {
     /// The peer of the open chat is typing.
     pub typing: bool,
 
-    /// Open context menu, if any.
-    pub context_menu: Option<ContextMenu>,
-    /// Row (into `messages`) showing the floating reaction strip, if any.
-    pub react_row: Option<usize>,
-    /// True when the reaction strip's "+" emoji picker grid is expanded.
-    pub react_picker: bool,
+    /// Message-anchored overlay (context menu / reaction strip / forward picker).
+    pub row_overlay: Option<RowOverlay>,
     /// Message id being edited; its old text lives in `composer`.
     pub editing: Option<i32>,
 
     // -----------------------------------------------------------------
     // Group/channel creation + chat management
     // -----------------------------------------------------------------
-    /// The header "+" picker menu (New Group / New Channel) is open.
-    pub create_menu_open: bool,
-    /// Open creation modal, if any.
-    pub create_dialog: Option<CreateKind>,
-    /// Title typed in the creation modal.
-    pub create_title: String,
-    /// Description typed for a channel.
-    pub create_about: String,
-    /// Checkable contacts shown when creating a group: `(id, name, checked)`,
-    /// seeded from the known dialogs.
-    pub member_pick: Vec<(i64, String, bool)>,
-    /// Right-click mini menu over a chat-list row (id of that chat).
-    pub row_menu: Option<i64>,
-    /// Destructive action pending confirmation: (kind, chat id).
-    pub confirm_leave: Option<(ConfirmKind, i64)>,
+    /// Chat-list / creation overlay.
+    pub list_ui: ListUi,
     /// Message the composer is replying to, if any.
     pub reply_target: Option<ReplyTarget>,
-    /// Index of the message being forwarded (chat-picker overlay open).
-    pub forward_pick: Option<usize>,
     /// A downloaded document the user asked to open (consumed by the shell
     /// layer, which launches the system opener).
     pub open_file: Option<String>,
@@ -438,12 +449,8 @@ pub struct State {
     pub chat_info: Option<ChatDetail>,
     /// Members of the open group/channel (info panel).
     pub participants: Vec<ParticipantRow>,
-    /// Member id awaiting kick confirmation (inline Yes/No on its row).
-    pub kick_confirm: Option<i64>,
-    /// Member id whose admin context menu is open (right-click on a row).
-    pub admin_menu: Option<i64>,
-    /// Destructive admin action pending confirmation: (kind, member id).
-    pub admin_confirm: Option<(AdminConfirm, i64)>,
+    /// Open member-row popup (menu / kick or admin confirmation).
+    pub member_popup: Option<MemberPopup>,
     /// Bot-api id of the signed-in user (`MemberSelfId`); admin actions
     /// never apply to yourself.
     pub admin_self_id: Option<i64>,
@@ -455,12 +462,8 @@ pub struct State {
     /// Unix timestamp at which the next message should be sent, or `None` to
     /// send immediately. Set via the composer's schedule popover.
     pub schedule_at: Option<i64>,
-    /// Whether the composer's schedule popover is open.
-    pub schedule_popup: bool,
-    /// Whether the schedule popover is showing the custom date/time editor.
-    pub schedule_custom_edit: bool,
-    /// Current text of the custom date/time editor, `YYYY-MM-DD HH:MM` (UTC).
-    pub schedule_custom_input: String,
+    /// Composer's schedule popover state.
+    pub schedule_ui: ScheduleUi,
 
     // -----------------------------------------------------------------
     // Forum topics (chips bar of forum supergroups; namespaced `topic_`)
@@ -609,19 +612,10 @@ impl State {
             authenticated: false,
             connecting: false,
             typing: false,
-            context_menu: None,
-            react_row: None,
-            react_picker: false,
+            row_overlay: None,
             editing: None,
-            create_menu_open: false,
-            create_dialog: None,
-            create_title: String::new(),
-            create_about: String::new(),
-            member_pick: Vec::new(),
-            row_menu: None,
-            confirm_leave: None,
+            list_ui: ListUi::Closed,
             reply_target: None,
-            forward_pick: None,
             open_file: None,
             search_mode: None,
             search_query: String::new(),
@@ -655,16 +649,12 @@ impl State {
             info_open: false,
             chat_info: None,
             participants: Vec::new(),
-            kick_confirm: None,
-            admin_menu: None,
-            admin_confirm: None,
+            member_popup: None,
             admin_self_id: None,
             muted: false,
             blocked: false,
             schedule_at: None,
-            schedule_popup: false,
-            schedule_custom_edit: false,
-            schedule_custom_input: String::new(),
+            schedule_ui: ScheduleUi::Closed,
             topic_topics: Vec::new(),
             topic_is_forum: false,
             topic_selected: None,
@@ -947,7 +937,7 @@ impl State {
                     self.messages = Self::topic_view(&self.topic_all_messages, self.topic_selected);
                     self.loading = false;
                     self.editing = None;
-                    self.context_menu = None;
+                    self.row_overlay = None;
                     // Scroll to the bottom on open, or when a new message
                     // arrived (not for a plain edit/refresh).
                     if prev_len == 0 || self.messages.len() > prev_len {
@@ -970,48 +960,13 @@ impl State {
                     }
                 }
             }
-            UiMessage::NewMessage {
-                chat_id,
-                id,
-                text,
-                code,
-                date,
-                out,
-                photo,
-                doc,
-                sticker,
-                reply_to,
-                reply_to_top,
-                forwarded_from,
-                sender_name,
-                sender_id,
-                reactions,
-            } => {
+            UiMessage::NewMessage { chat_id, row } => {
+                let (id, date, out) = (row.id, row.date, row.out);
                 // Open chat? Merge the message (dedupe the optimistic local
                 // send, which is tagged id=0) into the full history, then
                 // mirror it into the topic-filtered view when it belongs.
                 if self.open_chat == Some(chat_id) {
                     self.loading = false;
-                    // Merge into the full history first; the topic-filtered
-                    // view then mirrors the stored row when it belongs to
-                    // the selected thread.
-                    let row = MsgRow {
-                        id,
-                        text,
-                        code,
-                        date,
-                        out,
-                        photo,
-                        doc,
-                        sticker,
-                        reply_to,
-                        reply_to_top,
-                        forwarded_from,
-                        sender_name,
-                        sender_id,
-                        reactions,
-                        ..MsgRow::text(0, "", 0, false)
-                    };
                     Self::merge_new_message(&mut self.topic_all_messages, row);
                     let stored = self.topic_all_messages.iter().find(|m| m.id == id).cloned();
                     let needs_sticker = stored.as_ref().is_some_and(|m| {
@@ -1031,19 +986,13 @@ impl State {
                     // arrived row needs a request; rescanning the backlog used
                     // to reissue downloads for every missing historical file.
                     if needs_sticker {
-                        let _ = self.req_tx.send(Request::DownloadSticker {
-                            chat_id,
-                            msg_id: id,
-                        });
+                        let _ = self.req_tx.send(Request::DownloadMedia(
+                            DownloadTarget::Sticker { chat_id, msg_id: id },
+                        ));
                     }
                     self.scroll_to_bottom = true;
                     if !out {
                         self.typing = false;
-                        // MarkRead is only sent once, on open. Without this,
-                        // a message that arrives while the chat is already
-                        // open is merged into the view but never marked read
-                        // server-side — the sender's read receipt only updates
-                        // after closing and reopening the chat.
                         let _ = self.req_tx.send(Request::MarkRead { id: chat_id });
                     }
                     self.invalidate_layout();
@@ -1051,11 +1000,11 @@ impl State {
                 }
                 // Otherwise: update the list row (preview + unread only for
                 // incoming messages).
-                if let Some(row) = self.dialogs.iter_mut().find(|r| r.id == chat_id) {
-                    row.subtitle = preview_text(&text, &photo, &doc, &sticker);
-                    row.date = date;
+                if let Some(d) = self.dialogs.iter_mut().find(|r| r.id == chat_id) {
+                    d.subtitle = preview_text(&row.text, &row.photo, &row.doc, &row.sticker);
+                    d.date = date;
                     if !out {
-                        row.unread += 1;
+                        d.unread += 1;
                     }
                     self.refresh_dialog_short(chat_id);
                 }
@@ -1099,7 +1048,7 @@ impl State {
                 if self.pinned_id.is_some_and(|p| ids.contains(&p)) {
                     self.pinned_id = None;
                 }
-                self.context_menu = None;
+                self.row_overlay = None;
                 self.invalidate_layout();
             }
             UiMessage::PinnedMessage { chat_id, msg_id } => {
@@ -1118,18 +1067,18 @@ impl State {
             UiMessage::ChatCreated { id } => {
                 // The refreshed dialog list arrived first; jump into the new
                 // chat right away.
-                self.create_menu_open = false;
+                self.list_ui = ListUi::Closed;
                 self.open_chat(id);
             }
             UiMessage::ChatGone { id } => {
                 if self.open_chat == Some(id) {
                     self.close_chat();
                 }
-                if self.row_menu == Some(id) {
-                    self.row_menu = None;
-                }
-                if self.confirm_leave.map(|(_, cid)| cid) == Some(id) {
-                    self.confirm_leave = None;
+                if matches!(
+                    self.list_ui,
+                    ListUi::RowMenu(cid) | ListUi::ConfirmLeave { chat_id: cid, .. } if cid == id
+                ) {
+                    self.list_ui = ListUi::Closed;
                 }
             }
             UiMessage::MessageReactions {
@@ -1148,57 +1097,27 @@ impl State {
                     }
                 }
             }
-            UiMessage::PhotoReady {
-                chat_id,
-                msg_id,
-                path,
-            } => {
-                if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
-                        if m.id == msg_id {
-                            m.photo_path = path;
-                            break;
-                        }
-                    }
-                }
-            }
-            UiMessage::DocReady {
-                chat_id,
-                msg_id,
-                path,
-            } => {
-                if self.open_chat == Some(chat_id) {
-                    let downloaded = path.clone();
-                    for m in &mut self.messages {
-                        if m.id == msg_id {
-                            m.doc_path = downloaded.clone();
-                            break;
-                        }
-                    }
+            UiMessage::Downloaded { target, path } => match target {
+                DownloadTarget::StickerThumb { doc_id } => {
                     if let Some(p) = path {
-                        self.doc_downloaded(chat_id, msg_id, &p);
+                        self.sticker_thumbs.insert(doc_id, p);
                     }
                 }
-            }
-            UiMessage::StickerPathReady {
-                chat_id,
-                msg_id,
-                path,
-            } => {
-                if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
-                        if m.id == msg_id {
-                            m.sticker_path = path;
-                            break;
+                DownloadTarget::Photo { chat_id, msg_id } => {
+                    self.set_row_download(chat_id, msg_id, path, |m, p| m.photo_path = p);
+                }
+                DownloadTarget::Doc { chat_id, msg_id } => {
+                    self.set_row_download(chat_id, msg_id, path.clone(), |m, p| m.doc_path = p);
+                    if let Some(p) = path {
+                        if self.open_chat == Some(chat_id) {
+                            self.doc_downloaded(chat_id, msg_id, &p);
                         }
                     }
                 }
-            }
-            UiMessage::StickerThumbReady { doc_id, path } => {
-                if let Some(p) = path {
-                    self.sticker_thumbs.insert(doc_id, p);
+                DownloadTarget::Sticker { chat_id, msg_id } => {
+                    self.set_row_download(chat_id, msg_id, path, |m, p| m.sticker_path = p);
                 }
-            }
+            },
             UiMessage::StickerSets(sets) => {
                 // Only refresh when the picker still wants them (stale
                 // responses after a close are dropped).
@@ -1300,9 +1219,9 @@ impl State {
                 // The payload carries no chat id; members are only requested
                 // while the panel is open on the current chat.
                 if self.info_open {
-                    if let Some(k) = self.kick_confirm {
+                    if let Some(MemberPopup::Kick(k)) = self.member_popup {
                         if !rows.iter().any(|p| p.id == k) {
-                            self.kick_confirm = None;
+                            self.member_popup = None;
                         }
                     }
                     self.participants = rows;
@@ -1310,19 +1229,19 @@ impl State {
             }
             UiMessage::ParticipantKicked { user_id } => {
                 self.participants.retain(|p| p.id != user_id);
-                if self.kick_confirm == Some(user_id) {
-                    self.kick_confirm = None;
+                if self.member_popup == Some(MemberPopup::Kick(user_id)) {
+                    self.member_popup = None;
                 }
             }
             UiMessage::MemberUpdated { chat_id, user_id } => {
                 // An admin action landed server-side: refresh the member
                 // list of the open chat.
                 if self.open_chat == Some(chat_id) && self.info_open {
-                    if self.admin_confirm.is_some_and(|(_, u)| u == user_id) {
-                        self.admin_confirm = None;
-                    }
-                    if self.admin_menu == Some(user_id) {
-                        self.admin_menu = None;
+                    if matches!(
+                        self.member_popup,
+                        Some(MemberPopup::AdminConfirm { user_id: u, .. } | MemberPopup::AdminMenu(u)) if u == user_id
+                    ) {
+                        self.member_popup = None;
                     }
                     let _ = self.req_tx.send(Request::GetParticipants { id: chat_id });
                 }
@@ -1430,10 +1349,24 @@ impl State {
         }
     }
 
+    fn set_row_download(
+        &mut self,
+        chat_id: i64,
+        msg_id: i32,
+        path: Option<String>,
+        set: impl FnOnce(&mut MsgRow, Option<String>),
+    ) {
+        if self.open_chat == Some(chat_id) {
+            if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+                set(m, path);
+            }
+        }
+    }
+
     /// A message item clicked (left). If a context menu is open, the click
     /// hits the menu instead of the message behind it.
     pub fn click(&mut self, row: usize) {
-        if self.context_menu.is_some() {
+        if matches!(self.row_overlay, Some(RowOverlay::ContextMenu { .. })) {
             self.dismiss_menu();
             return;
         }
@@ -1460,10 +1393,10 @@ impl State {
                     }
                 }
                 None => {
-                    let _ = self.req_tx.send(Request::DownloadDoc {
-                        chat_id: self.open_chat.unwrap_or(0),
-                        msg_id,
-                    });
+                    let chat_id = self.open_chat.unwrap_or(0);
+                    let _ = self
+                        .req_tx
+                        .send(Request::DownloadMedia(DownloadTarget::Doc { chat_id, msg_id }));
                 }
             }
             return;
@@ -1549,7 +1482,7 @@ impl State {
         }
     }
 
-    /// Resolves a `DocReady` for a voice note into playable state (and starts
+    /// Resolves a finished document download for a voice note (and starts
     /// playback automatically, matching Telegram: click a voice note → it
     /// downloads + plays).
     fn doc_downloaded(&mut self, chat_id: i64, msg_id: i32, path: &str) {
@@ -1578,13 +1511,20 @@ impl State {
         if self.messages.get(row).is_none() {
             return;
         }
-        self.context_menu = Some(ContextMenu { row });
+        self.row_overlay = Some(RowOverlay::ContextMenu { row });
+    }
+
+    /// Message under the open context menu, if the context menu is open.
+    pub fn context_message(&self) -> Option<&MsgRow> {
+        match self.row_overlay {
+            Some(RowOverlay::ContextMenu { row }) => self.messages.get(row),
+            _ => None,
+        }
     }
 
     /// True when the context menu's target can be edited (own text messages).
     pub fn context_can_edit(&self) -> bool {
-        self.context_menu
-            .and_then(|c| self.messages.get(c.row))
+        self.context_message()
             .is_some_and(|m| m.out && m.doc.is_none() && m.sticker.is_none())
     }
 
@@ -1592,11 +1532,12 @@ impl State {
     /// Also closes the info panel's member admin menu (same dismissal
     /// contract: click-outside).
     pub fn dismiss_menu(&mut self) {
-        self.admin_menu = None;
-        if self.context_menu.is_none() {
-            return;
+        if matches!(self.member_popup, Some(MemberPopup::AdminMenu(_))) {
+            self.member_popup = None;
         }
-        self.context_menu = None;
+        if matches!(self.row_overlay, Some(RowOverlay::ContextMenu { .. })) {
+            self.row_overlay = None;
+        }
     }
 
     /// Escape: closes the topmost overlay — sticker picker, kick
@@ -1624,30 +1565,22 @@ impl State {
             self.close_sticker_picker();
             return;
         }
-        if self.kick_confirm.take().is_some() {
-            return; // only cancel the confirmation
-        }
-        if self.admin_confirm.take().is_some() {
-            return; // only cancel the admin confirmation
-        }
-        if self.admin_menu.take().is_some() {
-            return; // only close the admin menu
+        if self.member_popup.take().is_some() {
+            return; // only close the member confirmation/menu
         }
         if self.info_open {
             self.close_info();
             return;
         }
-        if self.create_dialog.take().is_some() {
-            self.create_title.clear();
-            self.create_about.clear();
-            self.member_pick.clear();
-            self.invalidate_layout();
-            return;
-        }
-        if self.row_menu.take().is_some() {
-            return;
-        }
-        if self.confirm_leave.take().is_some() {
+        if matches!(
+            self.list_ui,
+            ListUi::CreateDialog { .. } | ListUi::RowMenu(_) | ListUi::ConfirmLeave { .. }
+        ) {
+            let dialog = matches!(self.list_ui, ListUi::CreateDialog { .. });
+            self.list_ui = ListUi::Closed;
+            if dialog {
+                self.invalidate_layout();
+            }
             return;
         }
         // Emoji picker closes before the context menu (topmost-composer-first).
@@ -1660,9 +1593,10 @@ impl State {
             self.close_settings();
             return;
         }
-        self.context_menu = None;
-        if self.react_row.take().is_some() || self.react_picker {
-            self.react_picker = false;
+        let had_react = matches!(self.row_overlay, Some(RowOverlay::ReactStrip { .. }));
+        let had_forward = matches!(self.row_overlay, Some(RowOverlay::ForwardPick { .. }));
+        self.row_overlay = None;
+        if had_react {
             self.invalidate_layout();
             return; // reaction strip (and expandable picker) closed itself
         }
@@ -1673,7 +1607,7 @@ impl State {
         if self.reply_target.take().is_some() {
             // Reply cancelled; keep the typed text.
         }
-        if self.forward_pick.take().is_some() {
+        if had_forward {
             return; // overlay closed; skip a redundant layout invalidation
         }
         self.invalidate_layout();
@@ -1716,10 +1650,10 @@ impl State {
 
     /// Click on the context menu's "Reply" item.
     pub fn context_reply(&mut self) {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() else {
             return;
         };
-        let Some(m) = self.messages.get(menu.row) else {
+        let Some(m) = self.messages.get(row) else {
             return;
         };
         let snippet = preview_text(&m.text, &m.photo, &m.doc, &m.sticker);
@@ -1732,19 +1666,19 @@ impl State {
 
     /// Click on the context menu's "Forward" item: opens the chat picker.
     pub fn context_forward(&mut self) {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() else {
             return;
         };
-        if self.messages.get(menu.row).is_none() {
+        if self.messages.get(row).is_none() {
             return;
         }
-        self.forward_pick = Some(menu.row);
+        self.row_overlay = Some(RowOverlay::ForwardPick { row });
         self.invalidate_layout();
     }
 
     /// Confirms a forward into `to_chat` (chat-picker selection).
     pub fn forward_to(&mut self, to_chat: i64) {
-        let Some(row) = self.forward_pick.take() else {
+        let Some(RowOverlay::ForwardPick { row }) = self.row_overlay.take() else {
             return;
         };
         let from_chat = match self.open_chat {
@@ -1763,9 +1697,9 @@ impl State {
 
     /// Click on the context menu's "Edit" item.
     pub fn context_edit(&mut self) {
-        if let Some(menu) = self.context_menu.take() {
+        if let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() {
             self.invalidate_layout();
-            if let Some(m) = self.messages.get(menu.row) {
+            if let Some(m) = self.messages.get(row) {
                 self.editing = Some(m.id);
                 self.composer = m.text.clone();
             }
@@ -1775,9 +1709,11 @@ impl State {
     /// Click on the context menu's "Copy" item: returns the copied text (or
     /// `None`), which the caller writes to the system clipboard.
     pub fn context_copy(&mut self) -> Option<String> {
-        let menu = self.context_menu.take()?;
+        let RowOverlay::ContextMenu { row } = self.row_overlay.take()? else {
+            return None;
+        };
         self.invalidate_layout();
-        let m = self.messages.get(menu.row)?;
+        let m = self.messages.get(row)?;
         let text = if m.text.is_empty() {
             // Photo-only message: nothing meaningful to copy.
             return None;
@@ -1789,10 +1725,10 @@ impl State {
 
     /// Click on the context menu's "Delete" item.
     pub fn context_delete(&mut self) {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() else {
             return;
         };
-        let Some(m) = self.messages.get(menu.row).cloned() else {
+        let Some(m) = self.messages.get(row).cloned() else {
             return;
         };
         let _ = self.req_tx.send(Request::DeleteMessage {
@@ -1811,10 +1747,10 @@ impl State {
 
     /// Click on the context menu's "Pin"/"Unpin" item.
     pub fn context_pin(&mut self) {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() else {
             return;
         };
-        let Some(m) = self.messages.get(menu.row).cloned() else {
+        let Some(m) = self.messages.get(row).cloned() else {
             return;
         };
         let pin = !m.pinned;
@@ -1838,19 +1774,19 @@ impl State {
 
     /// Whether the context-menu row is currently pinned (label switch).
     pub fn context_row_pinned(&self) -> bool {
-        self.context_menu
-            .and_then(|c| self.messages.get(c.row))
-            .is_some_and(|m| m.pinned)
+        self.context_message().is_some_and(|m| m.pinned)
     }
 
     /// Click on the context menu React item: swap the menu for the floating
     /// reaction strip anchored under the chosen message.
     pub fn context_react(&mut self) {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() else {
             return;
         };
-        self.react_row = Some(menu.row);
-        self.react_picker = false;
+        self.row_overlay = Some(RowOverlay::ReactStrip {
+            row,
+            picker: false,
+        });
         self.invalidate_layout();
     }
 
@@ -1858,10 +1794,9 @@ impl State {
     /// the message under the strip, then close it. The chip is echoed
     /// optimistically so it appears immediately, before the server round-trip.
     pub fn react(&mut self, emoji: &str) {
-        let Some(row) = self.react_row.take() else {
+        let Some(RowOverlay::ReactStrip { row, .. }) = self.row_overlay.take() else {
             return;
         };
-        self.react_picker = false;
         let Some(m) = self.messages.get(row) else {
             self.invalidate_layout();
             return;
@@ -1881,7 +1816,7 @@ impl State {
             if already {
                 m.reactions.retain(|c| c.emoji != emoji);
             } else {
-                merge_reactions(&mut m.reactions, &[chip.clone()]);
+                merge_reactions(&mut m.reactions, std::slice::from_ref(&chip));
             }
         }
         if let Some(m) = self.topic_all_messages.iter_mut().find(|m| m.id == msg_id) {
@@ -1889,7 +1824,7 @@ impl State {
             if already {
                 m.reactions.retain(|c| c.emoji != emoji);
             } else {
-                merge_reactions(&mut m.reactions, &[chip.clone()]);
+                merge_reactions(&mut m.reactions, std::slice::from_ref(&chip));
             }
         }
 
@@ -1903,16 +1838,19 @@ impl State {
 
     /// Close the reaction strip (and any expanded picker) without reacting.
     pub fn close_react(&mut self) {
-        if self.react_row.take().is_some() || self.react_picker {
-            self.react_picker = false;
+        if matches!(self.row_overlay, Some(RowOverlay::ReactStrip { .. })) {
+            self.row_overlay = None;
             self.invalidate_layout();
         }
     }
 
     /// Toggle the strip's "+" expanded emoji picker grid.
     pub fn toggle_react_picker(&mut self) {
-        if self.react_row.is_some() {
-            self.react_picker = !self.react_picker;
+        if let Some(RowOverlay::ReactStrip { row, picker }) = self.row_overlay {
+            self.row_overlay = Some(RowOverlay::ReactStrip {
+                row,
+                picker: !picker,
+            });
             self.invalidate_layout();
         }
     }
@@ -1922,7 +1860,7 @@ impl State {
         let Some(pinned) = self.pinned_id else {
             return;
         };
-        self.context_menu = None;
+        self.row_overlay = None;
         if let Some(y) = self.message_top_of(pinned) {
             self.scroll_to_bottom = false;
             self.scroll_target = Some(y);
@@ -1940,64 +1878,99 @@ impl State {
 
     /// Toggles the header "+" picker menu (New Group / New Channel).
     pub fn toggle_create_menu(&mut self) {
-        self.create_menu_open = !self.create_menu_open;
-        self.row_menu = None;
+        self.list_ui = if self.list_ui == ListUi::CreateMenu {
+            ListUi::Closed
+        } else {
+            ListUi::CreateMenu
+        };
     }
 
     /// Opens the creation modal pre-filled with the known dialogs as the
     /// checkable member list.
     pub fn open_create(&mut self, kind: CreateKind) {
-        self.create_menu_open = false;
-        self.create_dialog = Some(kind);
-        self.create_title.clear();
-        self.create_about.clear();
         // Contacts: every other known dialog (users and chats alike),
         // unchecked by default.
-        self.member_pick = self
+        let members = self
             .dialogs
             .iter()
-            .map(|d| (d.id, d.title.clone(), false))
+            .map(|d| MemberPick {
+                id: d.id,
+                name: d.title.clone(),
+                checked: false,
+            })
             .collect();
+        self.list_ui = ListUi::CreateDialog {
+            kind,
+            title: String::new(),
+            about: String::new(),
+            members,
+        };
     }
 
     /// Closes the creation modal and drops its draft input.
     pub fn cancel_create(&mut self) {
-        if self.create_dialog.take().is_none() {
-            return;
+        if self.create_dialog().is_some() {
+            self.list_ui = ListUi::Closed;
         }
-        self.create_title.clear();
-        self.create_about.clear();
-        self.member_pick.clear();
+    }
+
+    /// Borrows the open creation modal's fields, if one is open.
+    pub fn create_dialog(&self) -> Option<(CreateKind, &str, &str, &[MemberPick])> {
+        match &self.list_ui {
+            ListUi::CreateDialog {
+                kind,
+                title,
+                about,
+                members,
+            } => Some((*kind, title, about, members)),
+            _ => None,
+        }
+    }
+
+    /// Sets the creation modal's title (no-op when the modal is closed).
+    pub fn create_set_title(&mut self, text: String) {
+        if let ListUi::CreateDialog { title, .. } = &mut self.list_ui {
+            *title = text;
+        }
+    }
+
+    /// Sets the creation modal's description (no-op when the modal is closed).
+    pub fn create_set_about(&mut self, text: String) {
+        if let ListUi::CreateDialog { about, .. } = &mut self.list_ui {
+            *about = text;
+        }
     }
 
     /// Toggles a contact's checkbox in the member picker.
     pub fn toggle_member(&mut self, idx: usize) {
-        if let Some(entry) = self.member_pick.get_mut(idx) {
-            entry.2 = !entry.2;
+        if let ListUi::CreateDialog { members, .. } = &mut self.list_ui {
+            if let Some(entry) = members.get_mut(idx) {
+                entry.checked = !entry.checked;
+            }
         }
     }
 
     /// Submits the creation modal: sends the create request (groups carry the
     /// checked members) and closes the modal. Empty titles are ignored.
     pub fn submit_create(&mut self) {
-        let Some(kind) = self.create_dialog else {
+        let ListUi::CreateDialog {
+            kind,
+            title,
+            about,
+            members,
+        } = &self.list_ui
+        else {
             return;
         };
-        let title = self.create_title.trim().to_string();
+        let title = title.trim().to_string();
         if title.is_empty() {
             return;
         }
-        let about = self.create_about.trim().to_string();
-        let members: Vec<i64> = self
-            .member_pick
-            .iter()
-            .filter(|(_, _, on)| *on)
-            .map(|(id, _, _)| *id)
-            .collect();
+        let members = members.iter().filter(|m| m.checked).map(|m| m.id).collect();
         let _ = self.req_tx.send(Request::CreateChannel {
             title,
-            about,
-            megagroup: kind == CreateKind::Group,
+            about: about.trim().to_string(),
+            megagroup: *kind == CreateKind::Group,
             members,
         });
         self.cancel_create();
@@ -2005,37 +1978,34 @@ impl State {
 
     /// Right-click over a chat-list row: open its Leave/Delete mini menu.
     pub fn open_row_menu(&mut self, chat_id: i64) {
-        self.row_menu = Some(chat_id);
-        self.create_menu_open = false;
+        self.list_ui = ListUi::RowMenu(chat_id);
     }
-
-    /// Dismisses the chat-row mini menu (click elsewhere) — done inline via
-    /// `self.row_menu = None`.
 
     /// Asks for confirmation before leaving/deleting a chat (closes the row
     /// menu that raised it).
     pub fn ask_confirm(&mut self, kind: ConfirmKind, chat_id: i64) {
-        self.row_menu = None;
-        self.confirm_leave = Some((kind, chat_id));
+        self.list_ui = ListUi::ConfirmLeave { kind, chat_id };
     }
 
     /// Cancels the pending confirmation.
     pub fn cancel_confirm(&mut self) {
-        self.confirm_leave = None;
+        if matches!(self.list_ui, ListUi::ConfirmLeave { .. }) {
+            self.list_ui = ListUi::Closed;
+        }
     }
 
     /// Confirms the pending leave/delete: sends the request and closes the
     /// dialog. The list itself refreshes when the network answers with
     /// `Dialogs` + `ChatGone`.
     pub fn confirm_yes(&mut self) {
-        let Some((kind, id)) = self.confirm_leave.take() else {
+        let ListUi::ConfirmLeave { kind, chat_id } = self.list_ui else {
             return;
         };
-        let req = match kind {
-            ConfirmKind::Leave => Request::LeaveChat { id },
-            ConfirmKind::Delete => Request::DeleteChat { id },
-        };
-        let _ = self.req_tx.send(req);
+        self.list_ui = ListUi::Closed;
+        let _ = self.req_tx.send(match kind {
+            ConfirmKind::Leave => Request::LeaveChat { id: chat_id },
+            ConfirmKind::Delete => Request::DeleteChat { id: chat_id },
+        });
     }
 
     // Info panel (chat details + members)
@@ -2047,9 +2017,7 @@ impl State {
         self.info_open = true;
         self.chat_info = None;
         self.participants.clear();
-        self.kick_confirm = None;
-        self.admin_menu = None;
-        self.admin_confirm = None;
+        self.member_popup = None;
         if let Some(id) = self.open_chat {
             let _ = self.req_tx.send(Request::GetChatInfo { id });
             let _ = self.req_tx.send(Request::GetParticipants { id });
@@ -2059,9 +2027,7 @@ impl State {
     /// Closes the info panel (✕ button, header click or Escape).
     pub fn close_info(&mut self) {
         self.info_open = false;
-        self.kick_confirm = None;
-        self.admin_menu = None;
-        self.admin_confirm = None;
+        self.member_popup = None;
     }
 
     /// The Mute button: flips the local flag and pushes it server-side.
@@ -2087,47 +2053,56 @@ impl State {
 
     /// Opens/closes the composer's schedule popover.
     pub fn toggle_schedule_popup(&mut self) {
-        self.schedule_popup = !self.schedule_popup;
-        self.schedule_custom_edit = false;
+        self.schedule_ui = if self.schedule_ui == ScheduleUi::Closed {
+            ScheduleUi::Presets
+        } else {
+            ScheduleUi::Closed
+        };
     }
 
     /// Sets (or, with `None`, clears) the pending send schedule.
     pub fn set_schedule(&mut self, ts: Option<i64>) {
         self.schedule_at = ts;
-        self.schedule_popup = false;
-        self.schedule_custom_edit = false;
+        self.schedule_ui = ScheduleUi::Closed;
     }
 
-    /// Toggles the custom date/time editor in the schedule popover, seeding
-    /// the text field with the current UTC time (rounded to the next minute).
+    /// Toggles the custom date/time editor, seeding its text field with the
+    /// current UTC time (rounded up to the next minute) on first open.
     pub fn toggle_schedule_custom(&mut self) {
-        if !self.schedule_custom_edit && self.schedule_custom_input.is_empty() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let rounded = (now / 60 + 1) * 60;
-            if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(rounded, 0) {
-                self.schedule_custom_input = dt.format("%Y-%m-%d %H:%M").to_string();
+        self.schedule_ui = match &self.schedule_ui {
+            ScheduleUi::Custom { .. } => ScheduleUi::Presets,
+            _ => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let rounded = (now / 60 + 1) * 60;
+                let input = chrono::DateTime::<chrono::Utc>::from_timestamp(rounded, 0)
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                ScheduleUi::Custom { input }
             }
-        }
-        self.schedule_custom_edit = !self.schedule_custom_edit;
+        };
     }
 
-    /// Parses the custom date/time editor text (`YYYY-MM-DD HH:MM`, UTC) and
-    /// applies it as the pending schedule. Invalid input is treated as a no-op
-    /// (the editor stays open so the user can correct it).
+    /// Parses the custom date/time text (`YYYY-MM-DD HH:MM`, UTC) and applies
+    /// it as the pending schedule. Invalid input is a no-op (editor stays open).
     pub fn schedule_custom_submit(&mut self) {
-        let Ok(ts) = chrono::NaiveDateTime::parse_from_str(
-            self.schedule_custom_input.trim(),
-            "%Y-%m-%d %H:%M",
-        ) else {
+        let ScheduleUi::Custom { input } = &self.schedule_ui else {
             return;
         };
-        let ts = ts.and_utc().timestamp();
-        self.schedule_at = Some(ts);
-        self.schedule_popup = false;
-        self.schedule_custom_edit = false;
+        let Ok(ts) = chrono::NaiveDateTime::parse_from_str(input.trim(), "%Y-%m-%d %H:%M") else {
+            return;
+        };
+        self.schedule_at = Some(ts.and_utc().timestamp());
+        self.schedule_ui = ScheduleUi::Closed;
+    }
+
+    /// Updates the custom schedule editor text.
+    pub fn schedule_custom_input(&mut self, text: String) {
+        if let ScheduleUi::Custom { input } = &mut self.schedule_ui {
+            *input = text;
+        }
     }
 
     /// Preset scheduling options for the composer popover: (label, unix ts).
@@ -2146,14 +2121,14 @@ impl State {
     /// "Remove" was clicked on a member row: arm the inline confirmation.
     pub fn kick(&mut self, user_id: i64) {
         if self.participants.iter().any(|p| p.id == user_id) {
-            self.kick_confirm = Some(user_id);
+            self.member_popup = Some(MemberPopup::Kick(user_id));
         }
     }
 
     /// Confirms a pending kick: sends the request; the authoritative
     /// `ParticipantKicked` echo removes the row.
     pub fn kick_confirmed(&mut self) {
-        let Some(user_id) = self.kick_confirm.take() else {
+        let Some(MemberPopup::Kick(user_id)) = self.member_popup.take() else {
             return;
         };
         let Some(id) = self.open_chat else {
@@ -2175,9 +2150,7 @@ impl State {
         if admin_menu_items(p.role, is_self).is_empty() {
             return;
         }
-        self.admin_menu = Some(user_id);
-        self.admin_confirm = None;
-        self.kick_confirm = None;
+        self.member_popup = Some(MemberPopup::AdminMenu(user_id));
     }
 
     /// Applies a menu action: promote/demote fire immediately; the
@@ -2185,26 +2158,18 @@ impl State {
     pub fn admin_action(&mut self, user_id: i64, action: AdminAction) {
         match action {
             AdminAction::Promote | AdminAction::Demote => {
-                self.admin_menu = None;
+                self.member_popup = None;
                 let Some(id) = self.open_chat else {
                     return;
                 };
-                let req = match action {
-                    AdminAction::Promote => Request::AdminPromote { id, user_id },
-                    _ => Request::AdminDemote { id, user_id },
-                };
-                let _ = self.req_tx.send(req);
+                let _ = self.req_tx.send(Request::AdminMember { id, user_id, action });
             }
             AdminAction::Ban | AdminAction::Remove => {
-                if self.participants.iter().any(|p| p.id == user_id) {
-                    let kind = if action == AdminAction::Ban {
-                        AdminConfirm::Ban
-                    } else {
-                        AdminConfirm::Remove
-                    };
-                    self.admin_confirm = Some((kind, user_id));
-                }
-                self.admin_menu = None;
+                self.member_popup = self
+                    .participants
+                    .iter()
+                    .any(|p| p.id == user_id)
+                    .then_some(MemberPopup::AdminConfirm { action, user_id });
             }
         }
     }
@@ -2212,24 +2177,13 @@ impl State {
     /// Confirms the pending ban/remove: sends the request; the
     /// `MemberUpdated` echo refreshes the member list.
     pub fn admin_confirmed(&mut self) {
-        let Some((kind, user_id)) = self.admin_confirm.take() else {
+        let Some(MemberPopup::AdminConfirm { action, user_id }) = self.member_popup.take() else {
             return;
         };
         let Some(id) = self.open_chat else {
             return;
         };
-        let _ = self.req_tx.send(match kind {
-            AdminConfirm::Ban => Request::AdminBan {
-                id,
-                user_id,
-                kick_only: false,
-            },
-            AdminConfirm::Remove => Request::AdminBan {
-                id,
-                user_id,
-                kick_only: true,
-            },
-        });
+        let _ = self.req_tx.send(Request::AdminMember { id, user_id, action });
     }
 
     // -----------------------------------------------------------------
@@ -2283,9 +2237,15 @@ impl State {
             m.photo = optimistic.photo.or(m.photo.take());
             m.doc = optimistic.doc.or(m.doc.take());
             m.sticker = optimistic.sticker.or(m.sticker.take());
-            m.photo_path = optimistic.photo_path;
-            m.doc_path = optimistic.doc_path;
-            m.sticker_path = optimistic.sticker_path;
+            if m.photo_path.is_none() {
+                m.photo_path = optimistic.photo_path;
+            }
+            if m.doc_path.is_none() {
+                m.doc_path = optimistic.doc_path;
+            }
+            if m.sticker_path.is_none() {
+                m.sticker_path = optimistic.sticker_path;
+            }
             m.uploading = None;
         } else {
             rows.push(row);
@@ -2527,32 +2487,23 @@ impl State {
         self.dialog_scroll_offset = 0.0;
         self.scroll_to_bottom = false;
         // Overlays + one-shot interactions.
-        self.context_menu = None;
+        self.row_overlay = None;
         self.editing = None;
         self.composer.clear();
         self.drafts.clear();
         self.schedule_at = None;
-        self.schedule_popup = false;
+        self.schedule_ui = ScheduleUi::Closed;
         self.privacy.clear();
         self.viewer = None;
         self.reply_target = None;
-        self.forward_pick = None;
         self.info_open = false;
         self.chat_info = None;
         self.participants.clear();
-        self.kick_confirm = None;
-        self.admin_menu = None;
-        self.admin_confirm = None;
+        self.member_popup = None;
         self.muted = false;
         self.topic_reset();
         self.pinned_id = None;
-        self.create_menu_open = false;
-        self.create_dialog = None;
-        self.create_title.clear();
-        self.create_about.clear();
-        self.member_pick.clear();
-        self.row_menu = None;
-        self.confirm_leave = None;
+        self.list_ui = ListUi::Closed;
         self.confirm_clear_cache = false;
         self.sticker_picker_open = false;
         self.emoji_panel_open = false;
@@ -2698,7 +2649,7 @@ impl State {
                         });
                     // The pending schedule (if any) is consumed by this send.
                     self.schedule_at = None;
-                    self.schedule_popup = false;
+                    self.schedule_ui = ScheduleUi::Closed;
                 }
             }
             self.typing = false;
@@ -2881,11 +2832,8 @@ impl State {
         self.loading = true;
         self.chat_title.clear();
         self.editing = None;
-        self.context_menu = None;
-        self.react_row = None;
-        self.react_picker = false;
+        self.row_overlay = None;
         self.reply_target = None;
-        self.forward_pick = None;
         self.pending_jump_id = None;
         self.pinned_id = None;
         self.composer.clear();
@@ -2895,9 +2843,7 @@ impl State {
         self.info_open = false;
         self.chat_info = None;
         self.participants.clear();
-        self.kick_confirm = None;
-        self.admin_menu = None;
-        self.admin_confirm = None;
+        self.member_popup = None;
         self.muted = false;
         self.topic_reset();
         self.emoji_panel_open = false;
@@ -2921,14 +2867,12 @@ impl State {
         self.composer.clear();
         self.messages.clear();
         self.editing = None;
-        self.context_menu = None;
+        self.row_overlay = None;
         self.pinned_id = None;
         self.info_open = false;
         self.chat_info = None;
         self.participants.clear();
-        self.kick_confirm = None;
-        self.admin_menu = None;
-        self.admin_confirm = None;
+        self.member_popup = None;
         self.muted = false;
         self.topic_reset();
         self.emoji_panel_open = false;
@@ -2939,8 +2883,6 @@ impl State {
         self.invalidate_layout();
     }
 
-    /// Path of the photo attached to row, if any and already downloaded.
-    ///
     // -------------------------------------------------------------------
     // Search (global + in-chat)
     // -------------------------------------------------------------------
@@ -3051,7 +2993,7 @@ impl State {
 
     pub fn back(&mut self) {
         self.viewer = None;
-        if self.context_menu.take().is_some() {
+        if self.row_overlay.take().is_some() {
             self.invalidate_layout();
         }
         self.editing = None;
@@ -3142,7 +3084,7 @@ mod tests {
             "expected PinMessage request, got {reqs:?}"
         );
         assert_eq!(state.pinned_id, Some(1));
-        assert!(state.context_menu.is_none());
+        assert!(matches!(state.row_overlay, None));
 
         // Pinning again (row is now pinned) sends an unpin.
         state.open_context(0);
@@ -3286,7 +3228,7 @@ mod tests {
         assert_eq!(state.open_chat, None);
         assert!(state.messages.is_empty());
         assert!(state.editing.is_none());
-        assert!(state.context_menu.is_none());
+        assert!(matches!(state.row_overlay, None));
         drain(&mut req_rx);
     }
 
@@ -3294,11 +3236,11 @@ mod tests {
     fn left_click_outgoing_opens_edit() {
         let (mut state, _) = demo_state();
         state.open_context(1); // row 1 is outgoing ("mine")
-        assert!(state.context_menu.is_some());
+        assert!(state.row_overlay.is_some());
         state.context_edit();
         assert_eq!(state.editing, Some(2));
         assert_eq!(state.composer, "mine");
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
     }
 
     #[test]
@@ -3307,7 +3249,7 @@ mod tests {
         state.open_context(0); // row 0 is incoming
                                // The menu opens for any message now (reply/forward), but editing
                                // stays restricted to outgoing rows.
-        assert!(state.context_menu.is_some());
+        assert!(state.row_overlay.is_some());
         assert!(!state.context_can_edit());
     }
 
@@ -3316,7 +3258,7 @@ mod tests {
         let (mut state, mut req_rx) = demo_state();
         state.open_context(1);
         state.context_delete();
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
         assert!(!state.messages.iter().any(|m| m.id == 2));
         assert_eq!(state.messages.len(), 1);
         let reqs = drain(&mut req_rx);
@@ -3342,7 +3284,7 @@ mod tests {
         state.messages[0].photo_path = Some("/tmp/pic.jpg".into());
         state.open_context(1);
         state.click(0); // menu is open: dismiss, don't open the viewer
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
         assert!(state.viewer.is_none());
     }
 
@@ -3367,20 +3309,7 @@ mod tests {
         state.typing = true;
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 3,
-            text: "hey".into(),
-            code: vec![],
-            date: 300,
-            out: false,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(3, "hey", 300, false),
         });
         assert_eq!(state.messages.len(), 3);
         assert!(!state.typing);
@@ -3393,20 +3322,7 @@ mod tests {
         let _ = drain(&mut req_rx); // drop nothing sent during setup
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 13,
-            text: "hi".into(),
-            code: vec![],
-            date: 0,
-            out: false,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(13, "hi", 0, false),
         });
         // The user is looking at this chat: the incoming message must be
         // re-marked read server-side (not just rendered).
@@ -3431,20 +3347,7 @@ mod tests {
         let _ = drain(&mut req_rx);
         state.on_message(UiMessage::NewMessage {
             chat_id: 7,
-            id: 9,
-            text: "ping".into(),
-            code: vec![],
-            date: 0,
-            out: false,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(9, "ping", 0, false),
         });
         let reqs = drain(&mut req_rx);
         assert!(
@@ -3508,20 +3411,7 @@ mod tests {
         }];
         state.on_message(UiMessage::NewMessage {
             chat_id: 7,
-            id: 9,
-            text: "ping".into(),
-            code: vec![],
-            date: 400,
-            out: false,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(9, "ping", 400, false),
         });
         // The open chat's rows must be untouched.
         assert_eq!(state.messages.len(), 2);
@@ -3544,20 +3434,7 @@ mod tests {
 
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 777,
-            text: "hello".into(),
-            code: vec![],
-            date: 0,
-            out: true,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(777, "hello", 0, true),
         });
         // The update merged with the optimistic row: no duplicate.
         assert_eq!(state.messages.len(), 3);
@@ -3645,20 +3522,7 @@ mod tests {
         }];
         state.on_message(UiMessage::NewMessage {
             chat_id: 7,
-            id: 9,
-            text: "ping".into(),
-            code: vec![],
-            date: 400,
-            out: false,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(9, "ping", 400, false),
         });
         assert_eq!(state.dialogs[0].subtitle, "ping");
         assert_eq!(state.dialogs[0].unread, 1);
@@ -3678,7 +3542,7 @@ mod tests {
         state.escape();
         assert!(state.editing.is_none());
         assert!(state.composer.is_empty());
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
     }
 
     #[test]
@@ -3788,7 +3652,7 @@ mod tests {
         }];
         state.open_context(1); // forward my own message (id 2)
         state.context_forward();
-        assert_eq!(state.forward_pick, Some(1));
+        assert_eq!(state.row_overlay, Some(RowOverlay::ForwardPick { row: 1 }));
 
         state.forward_to(7);
         let reqs = drain(&mut req_rx);
@@ -3800,7 +3664,7 @@ mod tests {
                 to_chat: 7
             })
         ));
-        assert!(state.forward_pick.is_none(), "picker closes after send");
+        assert!(state.row_overlay.is_none(), "picker closes after send");
     }
 
     #[test]
@@ -3843,20 +3707,10 @@ mod tests {
         // The server echo replaces the optimistic row.
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 777,
-            text: String::new(),
-            code: vec![],
-            date: 500,
-            out: true,
-            photo: Some((640, 480)),
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow {
+                photo: Some((640, 480)),
+                ..MsgRow::text(777, "", 500, true)
+            },
         });
         assert_eq!(state.messages.len(), 3, "echo merges, no duplicate");
         let merged = state.messages.last().unwrap();
@@ -3975,7 +3829,7 @@ mod tests {
         state.open_search(SearchMode::Global);
         state.escape();
         assert!(!state.search_open());
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
     }
 
     #[test]
@@ -4106,23 +3960,21 @@ mod tests {
         seed_dialogs(&mut state);
 
         state.toggle_create_menu();
-        assert!(state.create_menu_open, "+ picker menu opens");
+        assert_eq!(state.list_ui, ListUi::CreateMenu, "+ picker menu opens");
         state.open_create(CreateKind::Group);
-        assert_eq!(state.create_dialog, Some(CreateKind::Group));
-        assert!(
-            !state.create_menu_open,
-            "picker closes when the modal opens"
+        assert_eq!(
+            state.create_dialog().map(|d| d.0),
+            Some(CreateKind::Group)
         );
         // Contacts seeded from the known dialogs, all unchecked.
-        assert_eq!(state.member_pick.len(), 3);
-        assert!(state.member_pick.iter().all(|(_, _, on)| !on));
+        let (_, _, _, members) = state.create_dialog().unwrap();
+        assert_eq!(members.len(), 3);
+        assert!(members.iter().all(|m| !m.checked));
 
         // Escape cancels and clears the draft.
-        state.create_title = "draft".into();
+        state.create_set_title("draft".into());
         state.escape();
-        assert!(state.create_dialog.is_none());
-        assert!(state.create_title.is_empty());
-        assert!(state.member_pick.is_empty());
+        assert_eq!(state.list_ui, ListUi::Closed);
         drain(&mut req_rx);
     }
 
@@ -4130,11 +3982,11 @@ mod tests {
     fn submit_channel_sends_request_and_closes() {
         let (mut state, mut req_rx) = demo_state();
         state.open_create(CreateKind::Channel);
-        state.create_title = "  My Channel  ".into();
-        state.create_about = "about it".into();
+        state.create_set_title("  My Channel  ".into());
+        state.create_set_about("about it".into());
         state.submit_create();
 
-        assert!(state.create_dialog.is_none(), "modal closes after submit");
+        assert!(state.create_dialog().is_none(), "modal closes after submit");
         let reqs = drain(&mut req_rx);
         assert!(
             matches!(
@@ -4148,7 +4000,7 @@ mod tests {
         // Empty titles are not submitted.
         state.open_create(CreateKind::Channel);
         state.submit_create();
-        assert!(state.create_dialog.is_some());
+        assert!(state.create_dialog().is_some());
         assert!(drain(&mut req_rx).is_empty());
     }
 
@@ -4159,7 +4011,7 @@ mod tests {
         state.open_create(CreateKind::Group);
         state.toggle_member(0);
         state.toggle_member(2);
-        state.create_title = "Team".into();
+        state.create_set_title("Team".into());
         state.submit_create();
 
         let reqs = drain(&mut req_rx);
@@ -4214,15 +4066,20 @@ mod tests {
     fn leave_and_delete_go_through_confirmation() {
         let (mut state, mut req_rx) = demo_state();
         state.open_row_menu(42);
-        assert_eq!(state.row_menu, Some(42));
+        assert_eq!(state.list_ui, ListUi::RowMenu(42));
 
         state.ask_confirm(ConfirmKind::Leave, 42);
-        assert!(state.row_menu.is_none(), "row menu closes");
-        assert_eq!(state.confirm_leave, Some((ConfirmKind::Leave, 42)));
+        assert_eq!(
+            state.list_ui,
+            ListUi::ConfirmLeave {
+                kind: ConfirmKind::Leave,
+                chat_id: 42
+            }
+        );
 
         // Cancel clears without sending anything.
         state.cancel_confirm();
-        assert!(state.confirm_leave.is_none());
+        assert_eq!(state.list_ui, ListUi::Closed);
         assert!(drain(&mut req_rx).is_empty());
 
         // Confirming a delete sends DeleteChat.
@@ -4230,16 +4087,16 @@ mod tests {
         state.confirm_yes();
         let reqs = drain(&mut req_rx);
         assert!(matches!(reqs.last(), Some(Request::DeleteChat { id: 42 })));
-        assert!(state.confirm_leave.is_none());
+        assert_eq!(state.list_ui, ListUi::Closed);
     }
 
     #[test]
     fn escape_closes_row_menu_before_other_overlays() {
         let (mut state, _) = demo_state();
-        state.row_menu = Some(42);
+        state.list_ui = ListUi::RowMenu(42);
         state.editing = Some(2);
         state.escape();
-        assert!(state.row_menu.is_none());
+        assert_eq!(state.list_ui, ListUi::Closed);
         assert_eq!(state.editing, Some(2), "deeper overlays are untouched");
     }
 
@@ -4295,7 +4152,7 @@ mod tests {
 
         // Click "remove" → arms the confirmation, no request yet.
         state.kick(2002);
-        assert_eq!(state.kick_confirm, Some(2002));
+        assert_eq!(state.member_popup, Some(MemberPopup::Kick(2002)));
         drain(&mut req_rx);
 
         // Confirm → request sent; row stays until the echo.
@@ -4316,11 +4173,11 @@ mod tests {
         // Echo removes the row and clears the confirmation.
         state.on_message(UiMessage::ParticipantKicked { user_id: 2002 });
         assert_eq!(state.participants.len(), 1);
-        assert_eq!(state.kick_confirm, None);
+        assert_eq!(state.member_popup, None);
 
         // Kicking an unknown member must not arm anything.
         state.kick(9999);
-        assert_eq!(state.kick_confirm, None);
+        assert_eq!(state.member_popup, None);
     }
 
     fn part(id: i64, role: crate::bridge::ParticipantRole) -> crate::bridge::ParticipantRow {
@@ -4362,20 +4219,20 @@ mod tests {
         ]));
 
         state.admin_open_menu(2001);
-        assert_eq!(state.admin_menu, None, "the owner gets no menu");
+        assert_eq!(state.member_popup, None, "the owner gets no menu");
 
         state.admin_open_menu(2003);
-        assert_eq!(state.admin_menu, Some(2003));
-        state.admin_menu = None;
+        assert_eq!(state.member_popup, Some(MemberPopup::AdminMenu(2003)));
+        state.member_popup = None;
 
         // Yourself: no menu even as a plain member.
         state.admin_self_id = Some(2002);
         state.admin_open_menu(2002);
-        assert_eq!(state.admin_menu, None, "you get no menu on yourself");
+        assert_eq!(state.member_popup, None, "you get no menu on yourself");
 
         state.admin_self_id = None;
         state.admin_open_menu(2002);
-        assert_eq!(state.admin_menu, Some(2002));
+        assert_eq!(state.member_popup, Some(MemberPopup::AdminMenu(2002)));
     }
 
     #[test]
@@ -4389,16 +4246,17 @@ mod tests {
 
         state.admin_open_menu(2002);
         state.admin_action(2002, AdminAction::Promote);
-        assert!(state.admin_menu.is_none(), "menu closes");
+        assert!(state.member_popup.is_none(), "menu closes");
         assert!(
             drain(&mut req_rx).iter().any(|r| matches!(
                 r,
-                Request::AdminPromote {
+                Request::AdminMember {
                     id: 42,
-                    user_id: 2002
+                    user_id: 2002,
+                    action: AdminAction::Promote
                 }
             )),
-            "expected AdminPromote"
+            "expected AdminMember Promote"
         );
 
         state.admin_open_menu(2003);
@@ -4406,12 +4264,13 @@ mod tests {
         assert!(
             drain(&mut req_rx).iter().any(|r| matches!(
                 r,
-                Request::AdminDemote {
+                Request::AdminMember {
                     id: 42,
-                    user_id: 2003
+                    user_id: 2003,
+                    action: AdminAction::Demote
                 }
             )),
-            "expected AdminDemote"
+            "expected AdminMember Demote"
         );
     }
 
@@ -4428,46 +4287,58 @@ mod tests {
         // Ban arms the confirmation; nothing is sent yet.
         state.admin_open_menu(2002);
         state.admin_action(2002, AdminAction::Ban);
-        assert_eq!(state.admin_confirm, Some((AdminConfirm::Ban, 2002)));
+        assert_eq!(
+            state.member_popup,
+            Some(MemberPopup::AdminConfirm {
+                action: AdminAction::Ban,
+                user_id: 2002
+            })
+        );
         assert!(drain(&mut req_rx).is_empty());
 
         // Escape cancels without sending.
         state.escape();
-        assert_eq!(state.admin_confirm, None);
+        assert_eq!(state.member_popup, None);
         assert!(drain(&mut req_rx).is_empty());
 
-        // Yes on a remove sends kick_only=true.
+        // Yes on a remove sends Remove.
         state.admin_open_menu(2002);
         state.admin_action(2002, AdminAction::Remove);
-        assert_eq!(state.admin_confirm, Some((AdminConfirm::Remove, 2002)));
+        assert_eq!(
+            state.member_popup,
+            Some(MemberPopup::AdminConfirm {
+                action: AdminAction::Remove,
+                user_id: 2002
+            })
+        );
         state.admin_confirmed();
         assert!(
             drain(&mut req_rx).iter().any(|r| matches!(
                 r,
-                Request::AdminBan {
+                Request::AdminMember {
                     id: 42,
                     user_id: 2002,
-                    kick_only: true
+                    action: AdminAction::Remove
                 }
             )),
-            "expected AdminBan kick_only=true"
+            "expected AdminMember Remove"
         );
-        assert_eq!(state.admin_confirm, None);
+        assert_eq!(state.member_popup, None);
 
-        // Yes on a ban sends kick_only=false.
+        // Yes on a ban sends Ban.
         state.admin_open_menu(2002);
         state.admin_action(2002, AdminAction::Ban);
         state.admin_confirmed();
         assert!(
             drain(&mut req_rx).iter().any(|r| matches!(
                 r,
-                Request::AdminBan {
+                Request::AdminMember {
                     id: 42,
                     user_id: 2002,
-                    kick_only: false
+                    action: AdminAction::Ban
                 }
             )),
-            "expected AdminBan kick_only=false"
+            "expected AdminMember Ban"
         );
     }
 
@@ -4507,7 +4378,7 @@ mod tests {
         state.admin_open_menu(2002);
 
         state.escape();
-        assert_eq!(state.admin_menu, None);
+        assert_eq!(state.member_popup, None);
         assert!(state.info_open, "only the menu closes first");
 
         state.escape();
@@ -4605,32 +4476,37 @@ mod tests {
     fn custom_schedule_parses_and_applies_utc_timestamp() {
         let (mut state, _) = demo_state();
         state.toggle_schedule_custom(); // opens the editor, seeds a timestamp
-        assert!(state.schedule_custom_edit);
-        assert!(!state.schedule_custom_input.is_empty());
+        let ScheduleUi::Custom { input } = &state.schedule_ui else {
+            panic!("expected Custom schedule editor");
+        };
+        assert!(!input.is_empty());
 
         // A valid entry applies and closes the popover / editor.
-        state.schedule_custom_input = "2026-09-01 12:00".into();
+        state.schedule_custom_input("2026-09-01 12:00".into());
         state.schedule_custom_submit();
         assert_eq!(state.schedule_at, Some(1788264000));
-        assert!(!state.schedule_popup);
-        assert!(!state.schedule_custom_edit);
+        assert_eq!(state.schedule_ui, ScheduleUi::Closed);
     }
 
     #[test]
     fn invalid_custom_schedule_is_a_noop() {
         let (mut state, _) = demo_state();
-        state.schedule_custom_edit = true;
-        state.schedule_custom_input = "not-a-date".into();
+        state.schedule_ui = ScheduleUi::Custom {
+            input: "not-a-date".into(),
+        };
         state.schedule_custom_submit();
         assert_eq!(state.schedule_at, None);
-        assert!(state.schedule_custom_edit); // editor stays open for correction
+        assert!(matches!(state.schedule_ui, ScheduleUi::Custom { .. })); // stays open
     }
 
     #[test]
     fn reacting_echoes_the_chip_optimistically() {
         let (mut state, mut req_rx) = demo_state();
         // Open the reaction strip on the second row (own message, id 2).
-        state.react_row = Some(1);
+        state.row_overlay = Some(RowOverlay::ReactStrip {
+            row: 1,
+            picker: false,
+        });
         assert!(state.messages[1].reactions.is_empty());
         state.react("👍");
         // The chip appears immediately (no server round-trip needed).
@@ -4639,13 +4515,16 @@ mod tests {
             .get(1)
             .and_then(|m| m.reactions.iter().find(|c| c.emoji == "👍"))
             .is_some());
-        assert!(state.react_row.is_none()); // strip closed
+        assert!(state.row_overlay.is_none()); // strip closed
         // And the toggle request is sent too.
         assert!(req_rx
             .try_recv()
             .is_ok_and(|r| matches!(r, Request::SendReaction { msg_id: 2, emoji, .. } if emoji == "👍")));
         // Pick the same emoji again => optimistically removed (server semantics).
-        state.react_row = Some(1);
+        state.row_overlay = Some(RowOverlay::ReactStrip {
+            row: 1,
+            picker: false,
+        });
         state.react("👍");
         assert!(state
             .messages
@@ -4725,7 +4604,7 @@ mod tests {
         assert!(!state.info_open, "panel closed on chat switch");
         assert!(state.chat_info.is_none(), "stale detail dropped");
         assert!(state.participants.is_empty(), "stale members dropped");
-        assert_eq!(state.kick_confirm, None);
+        assert_eq!(state.member_popup, None);
         assert!(!state.muted, "mute flag is per-chat");
         assert_eq!(state.pinned_id, None);
     }
@@ -4746,7 +4625,7 @@ mod tests {
 
         // First Escape cancels only the inline confirmation.
         state.escape();
-        assert_eq!(state.kick_confirm, None);
+        assert_eq!(state.member_popup, None);
         assert!(state.info_open, "panel must stay open");
 
         // Second Escape closes the panel itself.
@@ -4764,7 +4643,7 @@ mod tests {
         assert!(!state.info_open);
         assert!(state.chat_info.is_none());
         assert!(state.participants.is_empty());
-        assert!(state.kick_confirm.is_none());
+        assert!(state.member_popup.is_none());
     }
 
     #[test]
@@ -4799,9 +4678,9 @@ mod tests {
         state.open_context(0);
         state.escape();
         assert!(!state.emoji_panel_open, "panel must close first");
-        assert!(state.context_menu.is_some(), "menu must stay open");
+        assert!(state.row_overlay.is_some(), "menu must stay open");
         state.escape();
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
     }
 
     #[test]
@@ -4974,20 +4853,10 @@ mod tests {
         // The echo merges into the optimistic row and keeps the sticker.
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 777,
-            text: String::new(),
-            code: vec![],
-            date: 500,
-            out: true,
-            photo: None,
-            doc: None,
-            sticker: Some(StickerMeta { alt: "⭐".into() }),
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
+            row: MsgRow {
+                sticker: Some(StickerMeta { alt: "⭐".into() }),
+                ..MsgRow::text(777, "", 500, true)
+            },
         });
         assert!(
             !state.messages.iter().any(|m| m.id == 0),
@@ -5004,24 +4873,23 @@ mod tests {
         assert!(
             matches!(
                 reqs.last(),
-                Some(Request::DownloadSticker {
+                Some(Request::DownloadMedia(DownloadTarget::Sticker {
                     chat_id: 42,
                     msg_id: 777
-                })
+                }))
             ),
             "expected DownloadSticker for the merged row, got {reqs:?}"
         );
         assert!(
             !reqs
                 .iter()
-                .any(|r| matches!(r, Request::DownloadSticker { msg_id: 666, .. })),
+                .any(|r| matches!(r, Request::DownloadMedia(DownloadTarget::Sticker { msg_id: 666, .. }))),
             "a new message must not reissue historical downloads: {reqs:?}"
         );
 
         // The image path lands on the right row.
-        state.on_message(UiMessage::StickerPathReady {
-            chat_id: 42,
-            msg_id: 777,
+        state.on_message(UiMessage::Downloaded {
+            target: DownloadTarget::Sticker { chat_id: 42, msg_id: 777 },
             path: Some("/tmp/sticker.webp".into()),
         });
         let with_path = state.messages.iter().find(|m| m.id == 777).unwrap();
@@ -5033,20 +4901,10 @@ mod tests {
         let (mut state, _) = demo_state();
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 900,
-            text: String::new(),
-            code: vec![],
-            date: 600,
-            out: false,
-            photo: None,
-            doc: None,
-            sticker: Some(StickerMeta { alt: "🎉".into() }),
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
+            row: MsgRow {
+                sticker: Some(StickerMeta { alt: "🎉".into() }),
+                ..MsgRow::text(900, "", 600, false)
+            },
         });
         let row = state
             .messages
@@ -5269,7 +5127,7 @@ mod tests {
         assert!(state.dialog_short.is_empty());
         assert_eq!(state.scroll_offset, 0.0);
         assert_eq!(state.dialog_scroll_offset, 0.0);
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
         assert!(state.composer.is_empty());
         assert!(state.viewer.is_none());
         assert!(state.reply_target.is_none());
@@ -5323,15 +5181,15 @@ mod tests {
     fn escape_closes_settings_before_context_menu() {
         let (mut state, _) = demo_state();
         state.open_settings();
-        state.context_menu = Some(ContextMenu { row: 0 });
+        state.row_overlay = Some(RowOverlay::ContextMenu { row: 0 });
         state.escape();
         assert!(!state.settings_open);
         assert!(
-            state.context_menu.is_some(),
+            state.row_overlay.is_some(),
             "settings closes first; menu untouched"
         );
         state.escape();
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
     }
 
     // -----------------------------------------------------------------
@@ -5530,20 +5388,11 @@ mod tests {
         // anchors it to the thread (reply header = topic root).
         state.on_message(UiMessage::NewMessage {
             chat_id: 1002,
-            id: 70,
-            text: "hello thread".into(),
-            code: vec![],
-            date: 130,
-            out: true,
-            photo: None,
-            doc: None,
-            sticker: None,
-            reply_to: Some(20),
-            reply_to_top: Some(20),
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
+            row: MsgRow {
+                reply_to: Some(20),
+                reply_to_top: Some(20),
+                ..MsgRow::text(70, "hello thread", 130, true)
+            },
         });
         assert!(state.messages.iter().all(|m| m.id != 0), "row deduped");
         assert!(state.topic_all_messages.iter().all(|m| m.id != 0));
@@ -5597,20 +5446,7 @@ mod tests {
         state.topic_select(Some(20));
         state.on_message(UiMessage::NewMessage {
             chat_id: 1002,
-            id: 80,
-            text: "general arrival".into(),
-            code: vec![],
-            date: 140,
-            out: false,
-            photo: None,
-            doc: None,
-            sticker: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
+            row: MsgRow::text(80, "general arrival", 140, false),
         });
         // Recorded in the full history, kept out of the filtered view.
         assert!(state.topic_all_messages.iter().any(|m| m.id == 80));
