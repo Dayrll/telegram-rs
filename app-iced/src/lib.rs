@@ -1485,7 +1485,10 @@ pub fn chat_view(state: &State) -> Element<'_> {
     } else {
         horizontal_spacer()
     };
-    let fwd_layer: Element<'_> = if state.forward_pick.is_some() {
+    let fwd_layer: Element<'_> = if matches!(
+        state.row_overlay,
+        Some(state::RowOverlay::ForwardPick { .. })
+    ) {
         forward_layer(state)
     } else {
         horizontal_spacer()
@@ -4457,61 +4460,38 @@ fn menu_item<'a>(msg: Message, ic: Icon, label: &'a str, destructive: bool) -> E
     .into()
 }
 
+/// Entries of the open context menu, in display order.
+fn context_menu_entries(state: &State) -> Vec<(Message, Icon, &'static str, bool)> {
+    let can_edit = state.context_can_edit();
+    let has_text = state.context_message().is_some_and(|m| !m.text.is_empty());
+    let pin = if state.context_row_pinned() { "Unpin" } else { "Pin" };
+    let mut items = vec![
+        (Message::ContextReply, Icon::Reply, "Reply", false),
+        (Message::ContextReact, Icon::Smile, "React", false),
+        (Message::ContextForward, Icon::Forward, "Forward", false),
+        (Message::ContextPin, Icon::Pin, pin, false),
+    ];
+    if can_edit {
+        items.push((Message::ContextEdit, Icon::Edit, "Edit", false));
+    }
+    if has_text {
+        items.push((Message::ContextCopy, Icon::Copy, "Copy", false));
+    }
+    if can_edit {
+        items.push((Message::ContextDelete, Icon::Trash, "Delete", true));
+    }
+    items
+}
+
 /// The right-click context menu, rendered inline right under the message
 /// that raised it instead of an absolute overlay: floating a menu at the
 /// clicked coordinates isn't available in iced, so anchoring it to the row
 /// is the closest faithful behaviour. Reply/forward apply to any message;
 /// edit stays restricted to the user's own text messages.
 fn context_menu_bar(state: &State) -> Element<'static> {
-    let can_edit = state.context_can_edit();
-    let has_text = state
-        .context_menu
-        .and_then(|c| state.messages.get(c.row))
-        .is_some_and(|m| !m.text.is_empty());
-
     let mut items = column![].spacing(2);
-    items = items.push(menu_item(
-        Message::ContextReply,
-        Icon::Reply,
-        "Reply",
-        false,
-    ));
-    items = items.push(menu_item(
-        Message::ContextReact,
-        Icon::Smile,
-        "React",
-        false,
-    ));
-    items = items.push(menu_item(
-        Message::ContextForward,
-        Icon::Forward,
-        "Forward",
-        false,
-    ));
-    let pinned_label = if state.context_row_pinned() {
-        "Unpin"
-    } else {
-        "Pin"
-    };
-    items = items.push(menu_item(
-        Message::ContextPin,
-        Icon::Pin,
-        pinned_label,
-        false,
-    ));
-    if can_edit {
-        items = items.push(menu_item(Message::ContextEdit, Icon::Edit, "Edit", false));
-    }
-    if has_text {
-        items = items.push(menu_item(Message::ContextCopy, Icon::Copy, "Copy", false));
-    }
-    if can_edit {
-        items = items.push(menu_item(
-            Message::ContextDelete,
-            Icon::Trash,
-            "Delete",
-            true,
-        ));
+    for (msg, ic, label, destructive) in context_menu_entries(state) {
+        items = items.push(menu_item(msg, ic, label, destructive));
     }
 
     let menu_el = container(items)
@@ -4618,20 +4598,10 @@ const LIST_OVERSCAN: usize = 16;
 /// the viewport bottom (hard to read, no separation from the composer).
 const LIST_BOTTOM_PAD: f32 = 28.0;
 
-/// Number of items the open context menu shows.
-fn context_menu_items(state: &State) -> usize {
-    let can_edit = state.context_can_edit();
-    let has_text = state
-        .context_menu
-        .and_then(|c| state.messages.get(c.row))
-        .is_some_and(|m| !m.text.is_empty());
-    4 + usize::from(can_edit) + usize::from(has_text) + usize::from(can_edit)
-}
-
 /// Rendered height of the open context menu (items + spacing + padding) —
 /// used to clamp the overlay position inside the content area.
 fn context_menu_h(state: &State) -> f32 {
-    let n = context_menu_items(state) as f32;
+    let n = context_menu_entries(state).len() as f32;
     CONTEXT_ITEM_H * n + (n - 1.0).max(0.0) * 2.0 + 2.0 * CONTEXT_MENU_PAD
 }
 
@@ -4753,10 +4723,18 @@ pub fn messages_list(state: &State, pane_w: f32, view_h: f32) -> Element<'_> {
     // Reaction strip as a floating overlay first (it replaces the context
     // menu when opened from it, so at most one overlay is ever shown): a
     // `stack` layer anchored under the target row, like the context menu.
-    let content = if let Some(react_row) = state.react_row {
+    let react_strip = match state.row_overlay {
+        Some(state::RowOverlay::ReactStrip { row, picker }) => Some((row, picker)),
+        _ => None,
+    };
+    let context_row = match state.row_overlay {
+        Some(state::RowOverlay::ContextMenu { row }) => Some(row),
+        _ => None,
+    };
+    let content = if let Some((react_row, react_picker)) = react_strip {
         let row = react_row.min(n.saturating_sub(1));
         // The expanded "+" picker grid is much taller than the quick pill.
-        let strip_h = if state.react_picker {
+        let strip_h = if react_picker {
             REACT_PICKER_H
         } else {
             REACT_STRIP_H
@@ -4780,7 +4758,7 @@ pub fn messages_list(state: &State, pane_w: f32, view_h: f32) -> Element<'_> {
         let m = &state.messages[row];
         let x = 8.0;
         let layer = mouse_area(
-            container(reaction_strip(state.react_picker))
+            container(reaction_strip(react_picker))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(if m.out {
@@ -4804,8 +4782,8 @@ pub fn messages_list(state: &State, pane_w: f32, view_h: f32) -> Element<'_> {
     // participates in the column layout — opening it must not push the
     // messages down. It floats even if its row is currently virtualized out
     // (`tops` covers every row).
-    } else if let Some(menu) = state.context_menu {
-        let row = menu.row.min(n.saturating_sub(1));
+    } else if let Some(row) = context_row {
+        let row = row.min(n.saturating_sub(1));
         // Position in VIEWPORT space: the menu must stay on screen, so the
         // flip compares against the visible height (not the content tail —
         // comparing against it made menus near the list bottom open off-screen).

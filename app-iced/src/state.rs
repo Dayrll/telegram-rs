@@ -184,11 +184,15 @@ fn write_notifications_at(path: &std::path::Path, on: bool) {
     let _ = std::fs::write(path, if on { "on" } else { "off" });
 }
 
-/// Open context menu over a message (right-click / long-press).
+/// At most one message-anchored overlay is open at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ContextMenu {
-    /// Index of the message row the menu is over.
-    pub row: usize,
+pub enum RowOverlay {
+    /// Right-click action menu anchored to `row`.
+    ContextMenu { row: usize },
+    /// Floating reaction strip anchored to `row` (`picker` = "+" grid open).
+    ReactStrip { row: usize, picker: bool },
+    /// Chat picker to forward `row` to another chat.
+    ForwardPick { row: usize },
 }
 
 /// What the creation modal is currently creating.
@@ -319,12 +323,8 @@ pub struct State {
     /// The peer of the open chat is typing.
     pub typing: bool,
 
-    /// Open context menu, if any.
-    pub context_menu: Option<ContextMenu>,
-    /// Row (into `messages`) showing the floating reaction strip, if any.
-    pub react_row: Option<usize>,
-    /// True when the reaction strip's "+" emoji picker grid is expanded.
-    pub react_picker: bool,
+    /// Message-anchored overlay (context menu / reaction strip / forward picker).
+    pub row_overlay: Option<RowOverlay>,
     /// Message id being edited; its old text lives in `composer`.
     pub editing: Option<i32>,
 
@@ -348,8 +348,6 @@ pub struct State {
     pub confirm_leave: Option<(ConfirmKind, i64)>,
     /// Message the composer is replying to, if any.
     pub reply_target: Option<ReplyTarget>,
-    /// Index of the message being forwarded (chat-picker overlay open).
-    pub forward_pick: Option<usize>,
     /// A downloaded document the user asked to open (consumed by the shell
     /// layer, which launches the system opener).
     pub open_file: Option<String>,
@@ -599,9 +597,7 @@ impl State {
             authenticated: false,
             connecting: false,
             typing: false,
-            context_menu: None,
-            react_row: None,
-            react_picker: false,
+            row_overlay: None,
             editing: None,
             create_menu_open: false,
             create_dialog: None,
@@ -611,7 +607,6 @@ impl State {
             row_menu: None,
             confirm_leave: None,
             reply_target: None,
-            forward_pick: None,
             open_file: None,
             search_mode: None,
             search_query: String::new(),
@@ -933,7 +928,7 @@ impl State {
                     self.messages = Self::topic_view(&self.topic_all_messages, self.topic_selected);
                     self.loading = false;
                     self.editing = None;
-                    self.context_menu = None;
+                    self.row_overlay = None;
                     // Scroll to the bottom on open, or when a new message
                     // arrived (not for a plain edit/refresh).
                     if prev_len == 0 || self.messages.len() > prev_len {
@@ -1044,7 +1039,7 @@ impl State {
                 if self.pinned_id.is_some_and(|p| ids.contains(&p)) {
                     self.pinned_id = None;
                 }
-                self.context_menu = None;
+                self.row_overlay = None;
                 self.invalidate_layout();
             }
             UiMessage::PinnedMessage { chat_id, msg_id } => {
@@ -1362,7 +1357,7 @@ impl State {
     /// A message item clicked (left). If a context menu is open, the click
     /// hits the menu instead of the message behind it.
     pub fn click(&mut self, row: usize) {
-        if self.context_menu.is_some() {
+        if matches!(self.row_overlay, Some(RowOverlay::ContextMenu { .. })) {
             self.dismiss_menu();
             return;
         }
@@ -1507,13 +1502,20 @@ impl State {
         if self.messages.get(row).is_none() {
             return;
         }
-        self.context_menu = Some(ContextMenu { row });
+        self.row_overlay = Some(RowOverlay::ContextMenu { row });
+    }
+
+    /// Message under the open context menu, if the context menu is open.
+    pub fn context_message(&self) -> Option<&MsgRow> {
+        match self.row_overlay {
+            Some(RowOverlay::ContextMenu { row }) => self.messages.get(row),
+            _ => None,
+        }
     }
 
     /// True when the context menu's target can be edited (own text messages).
     pub fn context_can_edit(&self) -> bool {
-        self.context_menu
-            .and_then(|c| self.messages.get(c.row))
+        self.context_message()
             .is_some_and(|m| m.out && m.doc.is_none() && m.sticker.is_none())
     }
 
@@ -1524,7 +1526,9 @@ impl State {
         if matches!(self.member_popup, Some(MemberPopup::AdminMenu(_))) {
             self.member_popup = None;
         }
-        self.context_menu = None;
+        if matches!(self.row_overlay, Some(RowOverlay::ContextMenu { .. })) {
+            self.row_overlay = None;
+        }
     }
 
     /// Escape: closes the topmost overlay — sticker picker, kick
@@ -1582,9 +1586,10 @@ impl State {
             self.close_settings();
             return;
         }
-        self.context_menu = None;
-        if self.react_row.take().is_some() || self.react_picker {
-            self.react_picker = false;
+        let had_react = matches!(self.row_overlay, Some(RowOverlay::ReactStrip { .. }));
+        let had_forward = matches!(self.row_overlay, Some(RowOverlay::ForwardPick { .. }));
+        self.row_overlay = None;
+        if had_react {
             self.invalidate_layout();
             return; // reaction strip (and expandable picker) closed itself
         }
@@ -1595,7 +1600,7 @@ impl State {
         if self.reply_target.take().is_some() {
             // Reply cancelled; keep the typed text.
         }
-        if self.forward_pick.take().is_some() {
+        if had_forward {
             return; // overlay closed; skip a redundant layout invalidation
         }
         self.invalidate_layout();
@@ -1638,10 +1643,10 @@ impl State {
 
     /// Click on the context menu's "Reply" item.
     pub fn context_reply(&mut self) {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() else {
             return;
         };
-        let Some(m) = self.messages.get(menu.row) else {
+        let Some(m) = self.messages.get(row) else {
             return;
         };
         let snippet = preview_text(&m.text, &m.photo, &m.doc, &m.sticker);
@@ -1654,19 +1659,19 @@ impl State {
 
     /// Click on the context menu's "Forward" item: opens the chat picker.
     pub fn context_forward(&mut self) {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() else {
             return;
         };
-        if self.messages.get(menu.row).is_none() {
+        if self.messages.get(row).is_none() {
             return;
         }
-        self.forward_pick = Some(menu.row);
+        self.row_overlay = Some(RowOverlay::ForwardPick { row });
         self.invalidate_layout();
     }
 
     /// Confirms a forward into `to_chat` (chat-picker selection).
     pub fn forward_to(&mut self, to_chat: i64) {
-        let Some(row) = self.forward_pick.take() else {
+        let Some(RowOverlay::ForwardPick { row }) = self.row_overlay.take() else {
             return;
         };
         let from_chat = match self.open_chat {
@@ -1685,9 +1690,9 @@ impl State {
 
     /// Click on the context menu's "Edit" item.
     pub fn context_edit(&mut self) {
-        if let Some(menu) = self.context_menu.take() {
+        if let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() {
             self.invalidate_layout();
-            if let Some(m) = self.messages.get(menu.row) {
+            if let Some(m) = self.messages.get(row) {
                 self.editing = Some(m.id);
                 self.composer = m.text.clone();
             }
@@ -1697,9 +1702,11 @@ impl State {
     /// Click on the context menu's "Copy" item: returns the copied text (or
     /// `None`), which the caller writes to the system clipboard.
     pub fn context_copy(&mut self) -> Option<String> {
-        let menu = self.context_menu.take()?;
+        let RowOverlay::ContextMenu { row } = self.row_overlay.take()? else {
+            return None;
+        };
         self.invalidate_layout();
-        let m = self.messages.get(menu.row)?;
+        let m = self.messages.get(row)?;
         let text = if m.text.is_empty() {
             // Photo-only message: nothing meaningful to copy.
             return None;
@@ -1711,10 +1718,10 @@ impl State {
 
     /// Click on the context menu's "Delete" item.
     pub fn context_delete(&mut self) {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() else {
             return;
         };
-        let Some(m) = self.messages.get(menu.row).cloned() else {
+        let Some(m) = self.messages.get(row).cloned() else {
             return;
         };
         let _ = self.req_tx.send(Request::DeleteMessage {
@@ -1733,10 +1740,10 @@ impl State {
 
     /// Click on the context menu's "Pin"/"Unpin" item.
     pub fn context_pin(&mut self) {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() else {
             return;
         };
-        let Some(m) = self.messages.get(menu.row).cloned() else {
+        let Some(m) = self.messages.get(row).cloned() else {
             return;
         };
         let pin = !m.pinned;
@@ -1760,19 +1767,19 @@ impl State {
 
     /// Whether the context-menu row is currently pinned (label switch).
     pub fn context_row_pinned(&self) -> bool {
-        self.context_menu
-            .and_then(|c| self.messages.get(c.row))
-            .is_some_and(|m| m.pinned)
+        self.context_message().is_some_and(|m| m.pinned)
     }
 
     /// Click on the context menu React item: swap the menu for the floating
     /// reaction strip anchored under the chosen message.
     pub fn context_react(&mut self) {
-        let Some(menu) = self.context_menu.take() else {
+        let Some(RowOverlay::ContextMenu { row }) = self.row_overlay.take() else {
             return;
         };
-        self.react_row = Some(menu.row);
-        self.react_picker = false;
+        self.row_overlay = Some(RowOverlay::ReactStrip {
+            row,
+            picker: false,
+        });
         self.invalidate_layout();
     }
 
@@ -1780,10 +1787,9 @@ impl State {
     /// the message under the strip, then close it. The chip is echoed
     /// optimistically so it appears immediately, before the server round-trip.
     pub fn react(&mut self, emoji: &str) {
-        let Some(row) = self.react_row.take() else {
+        let Some(RowOverlay::ReactStrip { row, .. }) = self.row_overlay.take() else {
             return;
         };
-        self.react_picker = false;
         let Some(m) = self.messages.get(row) else {
             self.invalidate_layout();
             return;
@@ -1825,16 +1831,19 @@ impl State {
 
     /// Close the reaction strip (and any expanded picker) without reacting.
     pub fn close_react(&mut self) {
-        if self.react_row.take().is_some() || self.react_picker {
-            self.react_picker = false;
+        if matches!(self.row_overlay, Some(RowOverlay::ReactStrip { .. })) {
+            self.row_overlay = None;
             self.invalidate_layout();
         }
     }
 
     /// Toggle the strip's "+" expanded emoji picker grid.
     pub fn toggle_react_picker(&mut self) {
-        if self.react_row.is_some() {
-            self.react_picker = !self.react_picker;
+        if let Some(RowOverlay::ReactStrip { row, picker }) = self.row_overlay {
+            self.row_overlay = Some(RowOverlay::ReactStrip {
+                row,
+                picker: !picker,
+            });
             self.invalidate_layout();
         }
     }
@@ -1844,7 +1853,7 @@ impl State {
         let Some(pinned) = self.pinned_id else {
             return;
         };
-        self.context_menu = None;
+        self.row_overlay = None;
         if let Some(y) = self.message_top_of(pinned) {
             self.scroll_to_bottom = false;
             self.scroll_target = Some(y);
@@ -2436,7 +2445,7 @@ impl State {
         self.dialog_scroll_offset = 0.0;
         self.scroll_to_bottom = false;
         // Overlays + one-shot interactions.
-        self.context_menu = None;
+        self.row_overlay = None;
         self.editing = None;
         self.composer.clear();
         self.drafts.clear();
@@ -2445,7 +2454,6 @@ impl State {
         self.privacy.clear();
         self.viewer = None;
         self.reply_target = None;
-        self.forward_pick = None;
         self.info_open = false;
         self.chat_info = None;
         self.participants.clear();
@@ -2788,11 +2796,8 @@ impl State {
         self.loading = true;
         self.chat_title.clear();
         self.editing = None;
-        self.context_menu = None;
-        self.react_row = None;
-        self.react_picker = false;
+        self.row_overlay = None;
         self.reply_target = None;
-        self.forward_pick = None;
         self.pending_jump_id = None;
         self.pinned_id = None;
         self.composer.clear();
@@ -2826,7 +2831,7 @@ impl State {
         self.composer.clear();
         self.messages.clear();
         self.editing = None;
-        self.context_menu = None;
+        self.row_overlay = None;
         self.pinned_id = None;
         self.info_open = false;
         self.chat_info = None;
@@ -2952,7 +2957,7 @@ impl State {
 
     pub fn back(&mut self) {
         self.viewer = None;
-        if self.context_menu.take().is_some() {
+        if self.row_overlay.take().is_some() {
             self.invalidate_layout();
         }
         self.editing = None;
@@ -3043,7 +3048,7 @@ mod tests {
             "expected PinMessage request, got {reqs:?}"
         );
         assert_eq!(state.pinned_id, Some(1));
-        assert!(state.context_menu.is_none());
+        assert!(matches!(state.row_overlay, None));
 
         // Pinning again (row is now pinned) sends an unpin.
         state.open_context(0);
@@ -3187,7 +3192,7 @@ mod tests {
         assert_eq!(state.open_chat, None);
         assert!(state.messages.is_empty());
         assert!(state.editing.is_none());
-        assert!(state.context_menu.is_none());
+        assert!(matches!(state.row_overlay, None));
         drain(&mut req_rx);
     }
 
@@ -3195,11 +3200,11 @@ mod tests {
     fn left_click_outgoing_opens_edit() {
         let (mut state, _) = demo_state();
         state.open_context(1); // row 1 is outgoing ("mine")
-        assert!(state.context_menu.is_some());
+        assert!(state.row_overlay.is_some());
         state.context_edit();
         assert_eq!(state.editing, Some(2));
         assert_eq!(state.composer, "mine");
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
     }
 
     #[test]
@@ -3208,7 +3213,7 @@ mod tests {
         state.open_context(0); // row 0 is incoming
                                // The menu opens for any message now (reply/forward), but editing
                                // stays restricted to outgoing rows.
-        assert!(state.context_menu.is_some());
+        assert!(state.row_overlay.is_some());
         assert!(!state.context_can_edit());
     }
 
@@ -3217,7 +3222,7 @@ mod tests {
         let (mut state, mut req_rx) = demo_state();
         state.open_context(1);
         state.context_delete();
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
         assert!(!state.messages.iter().any(|m| m.id == 2));
         assert_eq!(state.messages.len(), 1);
         let reqs = drain(&mut req_rx);
@@ -3243,7 +3248,7 @@ mod tests {
         state.messages[0].photo_path = Some("/tmp/pic.jpg".into());
         state.open_context(1);
         state.click(0); // menu is open: dismiss, don't open the viewer
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
         assert!(state.viewer.is_none());
     }
 
@@ -3501,7 +3506,7 @@ mod tests {
         state.escape();
         assert!(state.editing.is_none());
         assert!(state.composer.is_empty());
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
     }
 
     #[test]
@@ -3611,7 +3616,7 @@ mod tests {
         }];
         state.open_context(1); // forward my own message (id 2)
         state.context_forward();
-        assert_eq!(state.forward_pick, Some(1));
+        assert_eq!(state.row_overlay, Some(RowOverlay::ForwardPick { row: 1 }));
 
         state.forward_to(7);
         let reqs = drain(&mut req_rx);
@@ -3623,7 +3628,7 @@ mod tests {
                 to_chat: 7
             })
         ));
-        assert!(state.forward_pick.is_none(), "picker closes after send");
+        assert!(state.row_overlay.is_none(), "picker closes after send");
     }
 
     #[test]
@@ -3788,7 +3793,7 @@ mod tests {
         state.open_search(SearchMode::Global);
         state.escape();
         assert!(!state.search_open());
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
     }
 
     #[test]
@@ -4459,7 +4464,10 @@ mod tests {
     fn reacting_echoes_the_chip_optimistically() {
         let (mut state, mut req_rx) = demo_state();
         // Open the reaction strip on the second row (own message, id 2).
-        state.react_row = Some(1);
+        state.row_overlay = Some(RowOverlay::ReactStrip {
+            row: 1,
+            picker: false,
+        });
         assert!(state.messages[1].reactions.is_empty());
         state.react("👍");
         // The chip appears immediately (no server round-trip needed).
@@ -4468,13 +4476,16 @@ mod tests {
             .get(1)
             .and_then(|m| m.reactions.iter().find(|c| c.emoji == "👍"))
             .is_some());
-        assert!(state.react_row.is_none()); // strip closed
+        assert!(state.row_overlay.is_none()); // strip closed
         // And the toggle request is sent too.
         assert!(req_rx
             .try_recv()
             .is_ok_and(|r| matches!(r, Request::SendReaction { msg_id: 2, emoji, .. } if emoji == "👍")));
         // Pick the same emoji again => optimistically removed (server semantics).
-        state.react_row = Some(1);
+        state.row_overlay = Some(RowOverlay::ReactStrip {
+            row: 1,
+            picker: false,
+        });
         state.react("👍");
         assert!(state
             .messages
@@ -4628,9 +4639,9 @@ mod tests {
         state.open_context(0);
         state.escape();
         assert!(!state.emoji_panel_open, "panel must close first");
-        assert!(state.context_menu.is_some(), "menu must stay open");
+        assert!(state.row_overlay.is_some(), "menu must stay open");
         state.escape();
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
     }
 
     #[test]
@@ -5077,7 +5088,7 @@ mod tests {
         assert!(state.dialog_short.is_empty());
         assert_eq!(state.scroll_offset, 0.0);
         assert_eq!(state.dialog_scroll_offset, 0.0);
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
         assert!(state.composer.is_empty());
         assert!(state.viewer.is_none());
         assert!(state.reply_target.is_none());
@@ -5131,15 +5142,15 @@ mod tests {
     fn escape_closes_settings_before_context_menu() {
         let (mut state, _) = demo_state();
         state.open_settings();
-        state.context_menu = Some(ContextMenu { row: 0 });
+        state.row_overlay = Some(RowOverlay::ContextMenu { row: 0 });
         state.escape();
         assert!(!state.settings_open);
         assert!(
-            state.context_menu.is_some(),
+            state.row_overlay.is_some(),
             "settings closes first; menu untouched"
         );
         state.escape();
-        assert!(state.context_menu.is_none());
+        assert!(state.row_overlay.is_none());
     }
 
     // -----------------------------------------------------------------
