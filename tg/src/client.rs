@@ -1508,7 +1508,7 @@ fn reactions_of(msg: &grammers_client::message::Message) -> Vec<ReactionInfo> {
                 tl::enums::Reaction::Emoji(e) => Some(ReactionInfo {
                     emoji: e.emoticon.clone(),
                     count: c.count as u32,
-                    mine: c.chosen_order.is_some(),
+                    chosen: c.chosen_order.is_some(),
                 }),
                 _ => None,
             },

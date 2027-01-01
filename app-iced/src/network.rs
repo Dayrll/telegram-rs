@@ -2414,15 +2414,7 @@ fn msg_row_from_info(
     MsgRow {
         id: m.id,
         text: m.text,
-        code: m
-            .code
-            .into_iter()
-            .map(|c| CodeSpan {
-                start: c.start,
-                end: c.end,
-                block: c.block,
-            })
-            .collect(),
+        code: m.code,
         date: m.date,
         out: m.out,
         photo_path: photo.as_ref().and_then(|_| downloads.path(chat_id, m.id)),
@@ -2439,15 +2431,7 @@ fn msg_row_from_info(
         read: false,
         sender_name: m.sender_name,
         sender_id: m.sender_id,
-        reactions: m
-            .reactions
-            .iter()
-            .map(|r| crate::bridge::ReactionChip {
-                emoji: r.emoji.clone(),
-                count: r.count,
-                chosen: r.mine,
-            })
-            .collect(),
+        reactions: m.reactions,
         pinned: m.pinned,
     }
 }
@@ -2708,14 +2692,7 @@ fn handle_update(
                     chat_id,
                     id: msg.id(),
                     text: msg.text().to_string(),
-                    code: code_entities_of(&msg)
-                        .into_iter()
-                        .map(|c| CodeSpan {
-                            start: c.start,
-                            end: c.end,
-                            block: c.block,
-                        })
-                        .collect(),
+                    code: code_entities_of(&msg),
                     date: msg.date().as_second() as i32,
                     out: msg.outgoing(),
                     photo,
@@ -2898,51 +2875,6 @@ fn forward_name(
         .as_ref()
         .and_then(|peer| grammers_session::types::PeerId::from(peer.clone()).bot_api_dialog_id())?;
     peers.get(&chat_id).map(|(title, _)| title.clone())
-}
-
-/// Maps a core `ChatDetail` onto its bridge duplicate.
-fn chat_detail_to_bridge(d: tg::model::ChatDetail) -> ChatDetail {
-    let kind = match d.kind {
-        tg::model::ChatKind::User => ChatKind::User,
-        tg::model::ChatKind::Group => ChatKind::Group,
-        tg::model::ChatKind::Channel => ChatKind::Channel,
-        tg::model::ChatKind::Bot => ChatKind::Bot,
-    };
-    ChatDetail {
-        id: d.id,
-        title: d.title,
-        kind,
-        username: d.username,
-        bio: d.bio,
-        phone: d.phone,
-        members_count: d.members_count,
-        is_forum: d.is_forum,
-    }
-}
-
-/// Maps a core `TopicInfo` onto its bridge duplicate.
-fn topic_to_bridge(t: tg::model::TopicInfo) -> TopicRow {
-    TopicRow {
-        id: t.id,
-        root_msg_id: t.root_msg_id,
-        title: t.title,
-        icon_color: t.icon_color,
-    }
-}
-
-/// Maps a core `ParticipantRow` onto its bridge duplicate.
-fn participant_to_bridge(p: tg::model::ParticipantRow) -> ParticipantRow {
-    let role = match p.role {
-        tg::model::ParticipantRole::Creator => ParticipantRole::Creator,
-        tg::model::ParticipantRole::Admin => ParticipantRole::Admin,
-        tg::model::ParticipantRole::Member => ParticipantRole::Member,
-    };
-    ParticipantRow {
-        id: p.id,
-        name: p.name,
-        username: p.username,
-        role,
-    }
 }
 
 async fn handle_request(
@@ -3192,13 +3124,7 @@ async fn handle_request(
         },
         Request::GetMe => match tg.get_me().await {
             Ok(p) => {
-                let _ = ui_tx.send(UiMessage::MyProfile(MyProfile {
-                    name: p.name,
-                    last_name: p.last_name,
-                    username: p.username,
-                    phone: p.phone,
-                    bio: p.bio,
-                }));
+                let _ = ui_tx.send(UiMessage::MyProfile(p));
             }
             Err(e) => {
                 let _ = ui_tx.send(UiMessage::Error(format!("Could not load profile: {e}")));
@@ -3215,13 +3141,7 @@ async fn handle_request(
             // Echo the refreshed profile either way (server state is the truth).
             match tg.get_me().await {
                 Ok(p) => {
-                    let _ = ui_tx.send(UiMessage::MyProfile(MyProfile {
-                        name: p.name,
-                        last_name: p.last_name,
-                        username: p.username,
-                        phone: p.phone,
-                        bio: p.bio,
-                    }));
+                    let _ = ui_tx.send(UiMessage::MyProfile(p));
                 }
                 Err(e) => {
                     let _ = ui_tx.send(UiMessage::Error(format!("Could not load profile: {e}")));
@@ -3230,17 +3150,7 @@ async fn handle_request(
         }
         Request::GetSessions => match tg.sessions().await {
             Ok(list) => {
-                let sessions: Vec<SessionInfo> = list
-                    .into_iter()
-                    .map(|s| SessionInfo {
-                        device: s.device,
-                        platform: s.platform,
-                        country: s.country,
-                        current: s.current,
-                        hash: s.hash,
-                    })
-                    .collect();
-                let _ = ui_tx.send(UiMessage::Sessions(sessions));
+                let _ = ui_tx.send(UiMessage::Sessions(list));
             }
             Err(e) => {
                 let _ = ui_tx.send(UiMessage::Error(format!("Could not list sessions: {e}")));
@@ -3441,7 +3351,7 @@ async fn handle_request(
         Request::GetChatInfo { id } => match peers.get(&id) {
             Some((_, peer_ref)) => match tg.get_chat_detail(peer_ref).await {
                 Ok(detail) => {
-                    let _ = ui_tx.send(UiMessage::ChatInfo(chat_detail_to_bridge(detail)));
+                    let _ = ui_tx.send(UiMessage::ChatInfo(detail));
                 }
                 Err(e) => {
                     let _ = ui_tx.send(UiMessage::Error(format!("Could not load info: {e}")));
@@ -3503,9 +3413,7 @@ async fn handle_request(
                             let _ = ui_tx.send(UiMessage::MemberSelfId { id: sid });
                         }
                     }
-                    let _ = ui_tx.send(UiMessage::Participants(
-                        rows.into_iter().map(participant_to_bridge).collect(),
-                    ));
+                    let _ = ui_tx.send(UiMessage::Participants(rows));
                 }
                 Err(e) => {
                     let _ = ui_tx.send(UiMessage::Error(format!("Could not load members: {e}")));
@@ -3591,7 +3499,7 @@ async fn handle_request(
                 let _ = ui_tx.send(UiMessage::Topics {
                     id,
                     is_forum: forum,
-                    topics: topics.into_iter().map(topic_to_bridge).collect(),
+                    topics,
                 });
             }
             None => {
@@ -3631,13 +3539,7 @@ async fn handle_request(
                 Ok(parsed) => {
                     // The refreshed list is the server truth; the parsed
                     // service message (when present) selects the new chip.
-                    let topics = tg
-                        .get_topics(peer_ref)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(topic_to_bridge)
-                        .collect();
+                    let topics = tg.get_topics(peer_ref).await.unwrap_or_default();
                     let _ = ui_tx.send(UiMessage::Topics {
                         id,
                         is_forum: true,
@@ -3646,7 +3548,7 @@ async fn handle_request(
                     if let Some(t) = parsed {
                         let _ = ui_tx.send(UiMessage::TopicCreated {
                             chat_id: id,
-                            topic: topic_to_bridge(t),
+                            topic: t,
                         });
                     }
                 }

@@ -88,9 +88,8 @@ pub struct ForwardInfo {
 pub struct ReactionInfo {
     pub emoji: String,
     pub count: u32,
-    /// True when this reaction was given by the current account (so a toggle
-    /// can be offered later).
-    pub mine: bool,
+    /// True when this reaction was given by the current account.
+    pub chosen: bool,
 }
 /// A `code` / `pre` formatting entity of a message, precomputed to byte
 /// offsets so the UI can slice the UTF-8 `text` directly.
@@ -235,7 +234,7 @@ pub struct ParticipantRow {
 }
 
 /// The signed-in user's own profile (settings panel).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SelfProfile {
     /// Display name ("First Last").
     pub name: String,
@@ -247,7 +246,7 @@ pub struct SelfProfile {
 }
 
 /// One active authorization (session) of the account.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AuthSession {
     pub device: String,
     pub platform: String,

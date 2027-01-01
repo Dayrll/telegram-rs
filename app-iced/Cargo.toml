@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "telegram-rs"
 path = "src/main.rs"
@@ -40,7 +43,6 @@ ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 # QR sign-in: dependency-free bool-matrix generator (rasterized in qr_png.rs).
 qrcodegen = "1"
 flate2 = "1"
-rlottie = { version = "0.5.4", default-features = false, features = ["vendor-telegram"] }
 
 # Perf regression harness: `cargo bench -p app-iced` builds the real view
 # headlessly (lib target) and measures build/layout/raster time vs message count.
