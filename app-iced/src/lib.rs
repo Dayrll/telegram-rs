@@ -851,8 +851,10 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
             if cached {
                 state.voice_click(chat_id, msg_id, &path);
             } else {
-                // Not downloaded yet: fetch it, then DocReady auto-plays.
-                let _ = state.req_tx.send(Request::DownloadDoc { chat_id, msg_id });
+                // Not downloaded yet: fetch it, then completion auto-plays.
+                let _ = state
+                    .req_tx
+                    .send(Request::DownloadMedia(bridge::DownloadTarget::Doc { chat_id, msg_id }));
             }
         }
         Message::VoiceTick => state.on_voice_tick(),
@@ -5466,12 +5468,11 @@ mod tests {
         // Ellipsis-only decorations stay plain.
         assert!(line_spans("…").is_none());
         // Emoji in a preview split into text/emoji/text spans.
-        use iced::font::Font;
         let spans = line_spans("Great! see you tomorrow 👋").unwrap();
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].text, "Great! see you tomorrow ");
         assert_eq!(spans[1].text, "👋");
-        assert_eq!(spans[1].font, Some(Font::with_name("Noto Color Emoji")));
+        assert_eq!(spans[1].font, Some(emoji_font()));
     }
 
     #[test]
@@ -5482,12 +5483,11 @@ mod tests {
 
     #[test]
     fn body_spans_emoji_get_emoji_font() {
-        use iced::font::Font;
         let spans = body_spans("Salut 👋 !", &[]).unwrap();
         assert_eq!(spans.len(), 3);
         assert_eq!(spans[0].text, "Salut ");
         assert_eq!(spans[1].text, "👋");
-        assert_eq!(spans[1].font, Some(Font::with_name("Noto Color Emoji")));
+        assert_eq!(spans[1].font, Some(emoji_font()));
         assert_eq!(spans[2].text, " !");
         // Emoji + link in one message: both treatments compose.
         let spans = body_spans("docs 👉 https://doc.rust-lang.org", &[]).unwrap();

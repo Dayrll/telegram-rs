@@ -160,6 +160,37 @@ pub struct SearchHit {
     pub row: MsgRow,
 }
 
+/// One admin operation on a chat member (single source of truth shared by
+/// the UI menu, pending-confirmation state, and network request).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminAction {
+    Promote,
+    Demote,
+    Ban,
+    Remove,
+}
+
+impl AdminAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Promote => "Promote",
+            Self::Demote => "Demote",
+            Self::Ban => "Ban",
+            Self::Remove => "Remove",
+        }
+    }
+}
+
+/// Strictly-typed identity of a downloadable file, used both as the request
+/// payload, the cache-map key, and the download-completion tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DownloadTarget {
+    Photo { chat_id: i64, msg_id: i32 },
+    Doc { chat_id: i64, msg_id: i32 },
+    Sticker { chat_id: i64, msg_id: i32 },
+    StickerThumb { doc_id: i64 },
+}
+
 /// Request sent by the UI to the network.
 #[derive(Debug, Clone)]
 pub enum Request {
@@ -237,10 +268,8 @@ pub enum Request {
     GetParticipants { id: i64 },
     /// Removes a member from the open group/channel.
     KickParticipant { id: i64, user_id: i64 },
-    /// Downloads a message's document into the cache.
-    DownloadDoc { chat_id: i64, msg_id: i32 },
-    /// Downloads a message's sticker image into the cache.
-    DownloadSticker { chat_id: i64, msg_id: i32 },
+    /// Downloads a message attachment or picker thumbnail into the cache.
+    DownloadMedia(DownloadTarget),
     /// Sends an existing sticker (by document reference) to a chat.
     SendSticker {
         id: i64,
@@ -278,16 +307,11 @@ pub enum Request {
     ClearCache,
     /// Logs the account out (`auth.logOut`) and purges the local session.
     LogOut,
-    /// Grants every admin right to a member of the open group/channel.
-    AdminPromote { id: i64, user_id: i64 },
-    /// Revokes every admin right from a member of the open group/channel.
-    AdminDemote { id: i64, user_id: i64 },
-    /// Bans a member forever (`kick_only=false`) or just removes them from
-    /// the group, letting them rejoin (`kick_only=true`).
-    AdminBan {
+    /// Applies a promote/demote/ban/remove operation to a chat member.
+    AdminMember {
         id: i64,
         user_id: i64,
-        kick_only: bool,
+        action: AdminAction,
     },
     /// Loads the forum topics of a chat (empty list for non-forum chats).
     GetTopics { id: i64 },
@@ -327,25 +351,7 @@ pub enum UiMessage {
     },
     /// A new message was received live (incoming, or sent from another
     /// device of the same account).
-    NewMessage {
-        chat_id: i64,
-        id: i32,
-        text: String,
-        code: Vec<CodeSpan>,
-        date: i32,
-        out: bool,
-        photo: Option<(u32, u32)>,
-        doc: Option<DocMeta>,
-        /// Sticker attachment (emoji only; the image streams in via
-        /// `StickerPathReady`).
-        sticker: Option<StickerMeta>,
-        reply_to: Option<i32>,
-        reply_to_top: Option<i32>,
-        forwarded_from: Option<String>,
-        sender_name: Option<String>,
-        sender_id: Option<i64>,
-        reactions: Vec<ReactionChip>,
-    },
+    NewMessage { chat_id: i64, row: MsgRow },
     /// A message's reactions changed (added/removed/toggled).
     MessageReactions {
         chat_id: i64,
@@ -360,27 +366,11 @@ pub enum UiMessage {
         code: Vec<CodeSpan>,
         date: i32,
     },
-    /// A photo thumbnail was downloaded (path = on-disk location).
-    PhotoReady {
-        chat_id: i64,
-        msg_id: i32,
+    /// A requested download finished (`path = None` on failure).
+    Downloaded {
+        target: DownloadTarget,
         path: Option<String>,
     },
-    /// A document was downloaded (path = on-disk location).
-    DocReady {
-        chat_id: i64,
-        msg_id: i32,
-        path: Option<String>,
-    },
-    /// A sticker image was downloaded (path = on-disk location, `None` when
-    /// the fetch failed or the sticker can't be rendered).
-    StickerPathReady {
-        chat_id: i64,
-        msg_id: i32,
-        path: Option<String>,
-    },
-    /// A picker thumbnail was downloaded (`doc_id` keys it; path = location).
-    StickerThumbReady { doc_id: i64, path: Option<String> },
     /// The installed sticker packs arrived (picker panel data).
     StickerSets(Vec<StickerSetBridge>),
     /// Search results for `query`; `id` mirrors the `Request::Search` that

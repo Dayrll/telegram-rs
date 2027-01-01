@@ -15,28 +15,26 @@ use grammers_session::types::PeerRef;
 use super::client::Telegram;
 
 impl Telegram {
-    /// Blocks the user behind `peer_ref` (`messages.block`): they can no
-    /// longer message you, see your online status, or add you to groups.
-    pub async fn block_user(&self, peer_ref: &PeerRef) -> Result<()> {
-        self.client()
-            .invoke(&grammers_client::tl::functions::contacts::Block {
-                id: (*peer_ref).into(),
-                my_stories_from: false,
-            })
-            .await
-            .context("blocking user")?;
-        Ok(())
-    }
-
-    /// Lifts a block on `peer_ref` (`messages.unblock`).
-    pub async fn unblock_user(&self, peer_ref: &PeerRef) -> Result<()> {
-        self.client()
-            .invoke(&grammers_client::tl::functions::contacts::Unblock {
-                id: (*peer_ref).into(),
-                my_stories_from: false,
-            })
-            .await
-            .context("unblocking user")?;
+    /// Blocks (`blocked = true`) or unblocks (`blocked = false`) the user behind `peer_ref`.
+    pub async fn set_blocked(&self, peer_ref: &PeerRef, blocked: bool) -> Result<()> {
+        let peer = (*peer_ref).into();
+        if blocked {
+            self.client()
+                .invoke(&grammers_client::tl::functions::contacts::Block {
+                    id: peer,
+                    my_stories_from: false,
+                })
+                .await
+                .context("blocking user")?;
+        } else {
+            self.client()
+                .invoke(&grammers_client::tl::functions::contacts::Unblock {
+                    id: peer,
+                    my_stories_from: false,
+                })
+                .await
+                .context("unblocking user")?;
+        }
         Ok(())
     }
 }

@@ -4,6 +4,7 @@
 //! reused.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -23,9 +24,6 @@ use tokio::sync::mpsc;
 use crate::demo::serve_demo;
 
 use crate::bridge::{
-    ChatDetail, ChatKind, ChatRow, CodeSpan, DocKind, DocMeta, MsgRow, MyProfile, ParticipantRole,
-    ParticipantRow, Request, SearchHit, SessionInfo, StickerMeta, StickerSetBridge, TopicRow,
-    UiMessage,
     AdminAction, ChatRow, DocMeta, DownloadTarget, MsgRow, Request, SearchHit, StickerMeta,
     StickerSetBridge, UiMessage,
 };
@@ -365,187 +363,6 @@ pub fn network_subscription() -> iced::Subscription<crate::Message> {
     iced::Subscription::run(stream)
 }
 
-                        id: nid,
-                        text,
-                        code: vec![],
-                        date: now,
-                        out: true,
-                        photo: None,
-                        doc: None,
-                        sticker: None,
-                        reply_to,
-                        reply_to_top: reply_to,
-                        forwarded_from: None,
-                        sender_name: None,
-                        sender_id: None,
-                        reactions: vec![],
-                            id: nid,
-                            text: caption,
-                            code: vec![],
-                            date: now,
-                            out: true,
-                            photo: is_photo.then_some((640, 480)),
-                            doc: (!is_photo).then_some(DocMeta {
-                                name,
-                                size,
-                                kind: DocKind::File,
-                                duration: None,
-                            }),
-                            sticker: None,
-                            reply_to,
-                            reply_to_top: reply_to,
-                            forwarded_from: None,
-                            sender_name: None,
-                            sender_id: None,
-                            reactions: vec![],
-                        if !is_photo {
-                            // The document is already on disk (we just picked
-                            // it); expose it directly as downloaded.
-                            let _ = ui_tx.send(UiMessage::DocReady {
-                                chat_id: id,
-                                msg_id: nid,
-                                path: Some(path),
-                            });
-                        } else if let Some(p) = photo {
-                            let _ = ui_tx.send(UiMessage::PhotoReady {
-                                chat_id: id,
-                                msg_id: nid,
-                                path: Some(p),
-                            });
-                        }
-                        id: nid,
-                        text: origin.text,
-                        code: vec![],
-                        date: now,
-                        out: true,
-                        photo: origin.photo,
-                        doc: origin.doc,
-                        sticker: None,
-                        reply_to: None,
-                        reply_to_top: None,
-                        forwarded_from: Some(from_title),
-                        sender_name: None,
-                        sender_id: None,
-                        reactions: vec![],
-                    if let Some(p) = origin.photo_path {
-                        let _ = ui_tx.send(UiMessage::PhotoReady {
-                            chat_id: to_chat,
-                            msg_id: nid,
-                            path: Some(p),
-                        });
-                    }
-                    if let Some(p) = origin.doc_path {
-                        let _ = ui_tx.send(UiMessage::DocReady {
-                            chat_id: to_chat,
-                            msg_id: nid,
-                            path: Some(p),
-                        });
-                    }
-                Request::DownloadDoc { chat_id, msg_id } => {
-                    // Demo docs resolve to their canned stand-in file: a real
-                    // generated WAV for voice notes (so playback can be exercised),
-                    // a text file otherwise.
-                    let path = cache_dir().join("demo");
-                        demo_voice_wav(&path)
-                        path.join("doc.txt").to_string_lossy().into_owned()
-                    let _ = ui_tx.send(UiMessage::DocReady {
-                        chat_id,
-                        msg_id,
-                Request::AdminPromote { id, user_id } | Request::AdminDemote { id, user_id } => {
-                    let promote = matches!(req, Request::AdminPromote { .. });
-                    if let Some(rows) = parts.borrow_mut().get_mut(&id) {
-                        if let Some(p) = rows.iter_mut().find(|p| p.id == user_id) {
-                            if p.role != ParticipantRole::Creator {
-                                p.role = if promote {
-                                    ParticipantRole::Admin
-                                } else {
-                                    ParticipantRole::Member
-                                };
-                    // The server would answer through an update; pause briefly
-                    // so the demo feels round-trippy, then echo.
-                    let _ = ui_tx.send(UiMessage::MemberUpdated {
-                        chat_id: id,
-                        user_id,
-                    });
-                Request::AdminBan { id, user_id, .. } => {
-                    if let Some(rows) = parts.borrow_mut().get_mut(&id) {
-                        rows.retain(|p| p.id != user_id);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                    let _ = ui_tx.send(UiMessage::MemberUpdated {
-                        chat_id: id,
-                        user_id,
-                    });
-                }
-                        id: nid,
-                        text: format!("Topic \u{201c}{title}\u{201d} created"),
-                        code: vec![],
-                        date: now,
-                        out: false,
-                        photo: None,
-                        doc: None,
-                        sticker: None,
-                        reply_to: None,
-                        reply_to_top: None,
-                        forwarded_from: None,
-                        sender_name: None,
-                        sender_id: None,
-                        reactions: vec![],
-                        id: nid,
-                        text,
-                        code: vec![],
-                        date: now,
-                        out: true,
-                        photo: None,
-                        doc: None,
-                        sticker: None,
-                        reply_to: Some(topic_root),
-                        reply_to_top: Some(topic_root),
-                        forwarded_from: None,
-                        sender_name: None,
-                        sender_id: None,
-                        reactions: vec![],
-                            let _ = ui_tx.send(UiMessage::StickerThumbReady {
-                                doc_id: d.doc_id,
-                        id: nid,
-                        text: String::new(),
-                        code: vec![],
-                        date: now,
-                        out: true,
-                        photo: None,
-                        doc: None,
-                        sticker: Some(StickerMeta {
-                            alt: doc.alt.clone(),
-                        }),
-                        reply_to: None,
-                        reply_to_top: None,
-                        forwarded_from: None,
-                        sender_name: None,
-                        sender_id: None,
-                        reactions: vec![],
-                    let _ = ui_tx.send(UiMessage::StickerPathReady {
-                        chat_id: id,
-                        msg_id: nid,
-                        path: Some(doc.path.clone()),
-                    });
-                Request::DownloadSticker { chat_id, msg_id } => {
-                        let _ = ui_tx.send(UiMessage::StickerPathReady {
-                            chat_id,
-                            msg_id,
-                    id: next_id,
-                    text,
-                    code: vec![],
-                    date,
-                    out: false,
-                    photo: None,
-                    doc: None,
-                    sticker: None,
-                    reply_to: None,
-                    reply_to_top: None,
-                    forwarded_from: None,
-                    sender_name: None,
-                    sender_id: None,
-                    reactions: vec![],
 /// Sign-in flow (phone → code → 2FA), plus QR sign-in start/cancel routing.
 ///
 /// Returns once the user is signed in (phone/2FA arm, or the QR poller
@@ -875,68 +692,32 @@ fn authorization_user_name(authorization: &tl::enums::auth::Authorization) -> St
     }
 }
 
-/// Shared download state: on-disk photo/document paths (keyed by chat/message),
-/// sticker document references (for re-sending) and a concurrency cap for
-/// background MTProto transfers.
+/// Shared download cache: one map keyed by [`DownloadTarget`] instead of
+/// parallel photo/document/sticker/thumbnail maps, plus sticker document
+/// references (for re-sending) and MTProto transfer concurrency caps.
 struct Downloads {
-    photos: Mutex<HashMap<(i64, i32), String>>,
-    docs: Mutex<HashMap<(i64, i32), String>>,
-    stickers: Mutex<HashMap<(i64, i32), String>>,
+    paths: Mutex<HashMap<DownloadTarget, String>>,
     /// Document references seen in the picker listing:
     /// `doc_id -> (access_hash, file_reference)`, needed by `SendSticker`.
     sticker_refs: Mutex<HashMap<i64, (i64, Vec<u8>)>>,
-    /// On-disk picker thumbnails: `doc_id -> path`.
-    thumbs: Mutex<HashMap<i64, String>>,
     sem: Arc<Semaphore>,
-    /// Picker thumbnails use their own small budget so user-initiated
-    /// sticker loads never queue behind the startup media backlog
-    /// (avatars + history photo thumbnails can hold the shared semaphore
-    /// for tens of seconds on a real account).
+    /// User-initiated downloads and picker thumbnails use their own budget so
+    /// they never queue behind background photo/sticker prefetching.
     thumb_sem: Arc<Semaphore>,
 }
 
 impl Downloads {
     fn new() -> Self {
         Self {
-            photos: Mutex::new(HashMap::new()),
-            docs: Mutex::new(HashMap::new()),
-            stickers: Mutex::new(HashMap::new()),
+            paths: Mutex::new(HashMap::new()),
             sticker_refs: Mutex::new(HashMap::new()),
-            thumbs: Mutex::new(HashMap::new()),
             sem: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
             thumb_sem: Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY)),
         }
     }
 
-    fn path(&self, chat_id: i64, msg_id: i32) -> Option<String> {
-        self.photos.lock().unwrap().get(&(chat_id, msg_id)).cloned()
-    }
-
-    fn insert(&self, chat_id: i64, msg_id: i32, path: String) {
-        self.photos.lock().unwrap().insert((chat_id, msg_id), path);
-    }
-
-    fn doc_path(&self, chat_id: i64, msg_id: i32) -> Option<String> {
-        self.docs.lock().unwrap().get(&(chat_id, msg_id)).cloned()
-    }
-
-    fn insert_doc(&self, chat_id: i64, msg_id: i32, path: String) {
-        self.docs.lock().unwrap().insert((chat_id, msg_id), path);
-    }
-
-    fn sticker_path(&self, chat_id: i64, msg_id: i32) -> Option<String> {
-        self.stickers
-            .lock()
-            .unwrap()
-            .get(&(chat_id, msg_id))
-            .cloned()
-    }
-
-    fn insert_sticker(&self, chat_id: i64, msg_id: i32, path: String) {
-        self.stickers
-            .lock()
-            .unwrap()
-            .insert((chat_id, msg_id), path);
+    fn get(&self, target: DownloadTarget) -> Option<String> {
+        self.paths.lock().unwrap().get(&target).cloned()
     }
 }
 
@@ -1028,19 +809,20 @@ fn msg_row_from_info(
         })
     });
     let sticker_path = if sticker.is_some() {
-        downloads.sticker_path(chat_id, m.id)
+        downloads.get(DownloadTarget::Sticker { chat_id, msg_id: m.id })
     } else {
         None
     };
+    let cached = |t: DownloadTarget, present: bool| present.then(|| downloads.get(t)).flatten();
     MsgRow {
         id: m.id,
         text: m.text,
         code: m.code,
         date: m.date,
         out: m.out,
-        photo_path: photo.as_ref().and_then(|_| downloads.path(chat_id, m.id)),
+        photo_path: cached(DownloadTarget::Photo { chat_id, msg_id: m.id }, photo.is_some()),
         photo,
-        doc_path: doc.as_ref().and_then(|_| downloads.doc_path(chat_id, m.id)),
+        doc_path: cached(DownloadTarget::Doc { chat_id, msg_id: m.id }, doc.is_some()),
         doc,
         sticker,
         sticker_path,
@@ -1203,34 +985,12 @@ async fn serve(
                                 .iter()
                                 .map(|m| msg_row_from_info(m.clone(), open, &downloads, peers))
                                 .collect();
+                            prefetch_media(&tg, ui_tx, &downloads, open, *peer_ref, &rows);
                             let _ = ui_tx.send(UiMessage::Messages {
                                 id: open,
                                 title: title.clone(),
                                 rows,
                             });
-                            // Warm photo thumbnails for any new photo messages.
-                            for m in &msgs {
-                                if matches!(m.media, Some(tg::model::MediaKind::Photo { .. })) {
-                                    spawn_photo(
-                                        tg.clone(),
-                                        ui_tx.clone(),
-                                        downloads.clone(),
-                                        open,
-                                        *peer_ref,
-                                        m.id,
-                                    );
-                                }
-                                if matches!(m.media, Some(tg::model::MediaKind::Sticker { .. })) {
-                                    spawn_sticker_download(
-                                        tg.clone(),
-                                        ui_tx.clone(),
-                                        downloads.clone(),
-                                        open,
-                                        *peer_ref,
-                                        m.id,
-                                    );
-                                }
-                            }
                         }
                     }
                 }
@@ -1309,36 +1069,35 @@ fn handle_update(
                 } else {
                     msg.sender_id().and_then(|id| id.bot_api_dialog_id())
                 };
+                let reply_to_top = {
+                    let m: &grammers_client::message::Message = &msg;
+                    match &m.raw {
+                        tl::enums::Message::Message(tl::types::Message {
+                            reply_to: Some(tl::enums::MessageReplyHeader::Header(header)),
+                            ..
+                        }) => header.reply_to_top_id,
+                        _ => None,
+                    }
+                };
                 let _ = ui_tx.send(UiMessage::NewMessage {
                     chat_id,
-                    id: msg.id(),
-                    text: msg.text().to_string(),
-                    code: code_entities_of(&msg),
-                    date: msg.date().as_second() as i32,
-                    out: msg.outgoing(),
-                    photo,
-                    doc,
-                    sticker,
-                    reply_to: msg.reply_to_message_id(),
-                    // Thread root (`reply_to_top_id`): keeps in-thread replies to
-                    // other posts visible in the topic view (grammers exposes
-                    // only the direct reply target).
-                    reply_to_top: {
-                        let m: &grammers_client::message::Message = &msg;
-                        match &m.raw {
-                            tl::enums::Message::Message(tl::types::Message {
-                                reply_to: Some(tl::enums::MessageReplyHeader::Header(header)),
-                                ..
-                            }) => header.reply_to_top_id,
-                            _ => None,
-                        }
+                    row: MsgRow {
+                        id: msg.id(),
+                        text: msg.text().to_string(),
+                        code: code_entities_of(&msg),
+                        date: msg.date().as_second() as i32,
+                        out: msg.outgoing(),
+                        photo,
+                        doc,
+                        sticker,
+                        reply_to: msg.reply_to_message_id(),
+                        reply_to_top,
+                        forwarded_from,
+                        sender_name,
+                        sender_id,
+                        // Reactions arrive later as Update::MessageReactions.
+                        ..MsgRow::text(0, "", 0, false)
                     },
-                    forwarded_from,
-                    sender_name,
-                    sender_id,
-                    // Brand-new messages rarely carry reactions yet; they arrive
-                    // (and are rendered) as a later Update::MessageReactions.
-                    reactions: vec![],
                 });
             }
         }
@@ -1498,6 +1257,81 @@ fn forward_name(
     peers.get(&chat_id).map(|(title, _)| title.clone())
 }
 
+/// Looks up `id`'s peer or emits `"Unknown chat"` (the shared failure path for
+/// peer-targeted requests).
+fn lookup_peer(
+    peers: &HashMap<i64, (String, PeerRef)>,
+    ui_tx: &mpsc::UnboundedSender<UiMessage>,
+    id: i64,
+) -> Option<PeerRef> {
+    match peers.get(&id).map(|(_, p)| *p) {
+        Some(p) => Some(p),
+        None => {
+            let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+            None
+        }
+    }
+}
+
+fn send_req_error(ui_tx: &mpsc::UnboundedSender<UiMessage>, err: &str, e: &anyhow::Error) {
+    let _ = ui_tx.send(UiMessage::Error(format!("{err}: {e}")));
+}
+
+/// Runs a `Result<()>` operation on chat `id`; reports errors once instead of
+/// repeating a 3-level peer/result match per request arm. Returns `Ok == true`.
+async fn peer_exec<F, Fut>(
+    peers: &HashMap<i64, (String, PeerRef)>,
+    ui_tx: &mpsc::UnboundedSender<UiMessage>,
+    id: i64,
+    err: &str,
+    f: F,
+) -> bool
+where
+    F: FnOnce(PeerRef) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    match peers.get(&id).map(|(_, p)| *p) {
+        Some(pr) => match f(pr).await {
+            Ok(()) => true,
+            Err(e) => {
+                send_req_error(ui_tx, err, &e);
+                false
+            }
+        },
+        None => {
+            let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+            false
+        }
+    }
+}
+
+/// Runs a `Result<T>` operation on chat `id` and maps `Ok(T)` into a single
+/// reply `UiMessage`, centralizing peer-missing and error reporting.
+async fn peer_fetch<T, F, Fut, M>(
+    peers: &HashMap<i64, (String, PeerRef)>,
+    ui_tx: &mpsc::UnboundedSender<UiMessage>,
+    id: i64,
+    err: &str,
+    f: F,
+    map: M,
+) where
+    F: FnOnce(PeerRef) -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+    M: FnOnce(T) -> UiMessage,
+{
+    match peers.get(&id).map(|(_, p)| *p) {
+        Some(pr) => match f(pr).await {
+            Ok(v) => {
+                let _ = ui_tx.send(map(v));
+            }
+            Err(e) => send_req_error(ui_tx, err, &e),
+        },
+        None => {
+            let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+        }
+    }
+}
+
 async fn handle_request(
     tg: &Arc<Telegram>,
     ui_tx: &mpsc::UnboundedSender<UiMessage>,
@@ -1522,59 +1356,24 @@ async fn handle_request(
         Request::OpenChat { id } => match peers.get(&id) {
             Some((title, peer_ref)) => match tg.get_messages(peer_ref, MESSAGE_LIMIT).await {
                 Ok(messages) => {
-                    let msgs: Vec<MsgRow> = messages
+                    let rows: Vec<MsgRow> = messages
                         .into_iter()
                         .map(|m| msg_row_from_info(m, id, downloads, peers))
                         .collect();
+                    prefetch_media(tg, ui_tx, downloads, id, *peer_ref, &rows);
                     let _ = ui_tx.send(UiMessage::Messages {
                         id,
                         title: title.clone(),
-                        rows: msgs.clone(),
+                        rows,
                     });
-                    // Fetch photo thumbnails asynchronously: the conversation
-                    // is shown immediately, thumbnails stream in as they come.
-                    for m in &msgs {
-                        if m.photo.is_some() {
-                            spawn_photo(
-                                tg.clone(),
-                                ui_tx.clone(),
-                                downloads.clone(),
-                                id,
-                                *peer_ref,
-                                m.id,
-                            );
-                        }
-                        if m.sticker.is_some() {
-                            spawn_sticker_download(
-                                tg.clone(),
-                                ui_tx.clone(),
-                                downloads.clone(),
-                                id,
-                                *peer_ref,
-                                m.id,
-                            );
-                        }
-                    }
-                    // The chat's pinned message, if any (banner + jump target).
-                    match tg.get_pinned_message(peer_ref).await {
-                        Ok(Some(pinned)) => {
-                            let _ = ui_tx.send(UiMessage::PinnedMessage {
-                                chat_id: id,
-                                msg_id: Some(pinned.id),
-                            });
-                        }
-                        Ok(None) => {
-                            let _ = ui_tx.send(UiMessage::PinnedMessage {
-                                chat_id: id,
-                                msg_id: None,
-                            });
-                        }
-                        Err(_) => {}
+                    if let Ok(pinned) = tg.get_pinned_message(peer_ref).await {
+                        let _ = ui_tx.send(UiMessage::PinnedMessage {
+                            chat_id: id,
+                            msg_id: pinned.map(|p| p.id),
+                        });
                     }
                 }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load messages: {e}")));
-                }
+                Err(e) => send_req_error(ui_tx, "Could not load messages", &e),
             },
             None => {
                 let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
@@ -1591,23 +1390,39 @@ async fn handle_request(
                 );
             }
         }
-        Request::SendMessage { id, text, reply_to, schedule_at } => match peers.get(&id) {
-            Some((_, peer_ref)) => {
-                let schedule = schedule_at.map(|secs| {
-                    std::time::SystemTime::UNIX_EPOCH
-                        + std::time::Duration::from_secs(secs as u64)
-                });
-                if let Err(e) = tg
-                    .send_message(peer_ref, &text, reply_to, schedule)
-                    .await
-                {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+        Request::DownloadMedia(target) => match target {
+            DownloadTarget::Doc { chat_id, .. }
+            | DownloadTarget::Sticker { chat_id, .. }
+            | DownloadTarget::Photo { chat_id, .. } => {
+                if let Some(peer_ref) = lookup_peer(peers, ui_tx, chat_id) {
+                    spawn_download(
+                        tg.clone(),
+                        ui_tx.clone(),
+                        downloads.clone(),
+                        target,
+                        Some(peer_ref),
+                    );
                 }
             }
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+            DownloadTarget::StickerThumb { .. } => {
+                spawn_download(
+                    tg.clone(),
+                    ui_tx.clone(),
+                    downloads.clone(),
+                    target,
+                    None,
+                );
             }
         },
+        Request::SendMessage { id, text, reply_to, schedule_at } => {
+            let schedule = schedule_at.map(|secs| {
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
+            });
+            peer_exec(peers, ui_tx, id, "Send failed", |p| async move {
+                tg.send_message(&p, &text, reply_to, schedule).await
+            })
+            .await;
+        }
         Request::SendMedia {
             id,
             path,
@@ -1615,22 +1430,21 @@ async fn handle_request(
             is_photo: _,
             reply_to,
             token,
-        } => match peers.get(&id) {
-            Some((_, peer_ref)) => spawn_upload(
-                tg.clone(),
-                ui_tx.clone(),
-                downloads.clone(),
-                id,
-                *peer_ref,
-                std::path::PathBuf::from(path),
-                caption,
-                reply_to,
-                token,
-            ),
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+        } => {
+            if let Some(peer_ref) = lookup_peer(peers, ui_tx, id) {
+                spawn_upload(
+                    tg.clone(),
+                    ui_tx.clone(),
+                    downloads.clone(),
+                    id,
+                    peer_ref,
+                    std::path::PathBuf::from(path),
+                    caption,
+                    reply_to,
+                    token,
+                );
             }
-        },
+        }
         Request::ForwardMessage {
             from_chat,
             msg_id,
@@ -1638,53 +1452,25 @@ async fn handle_request(
         } => match (peers.get(&from_chat), peers.get(&to_chat)) {
             (Some((_, from_peer)), Some((_, to_peer))) => {
                 if let Err(e) = tg.forward_message(from_peer, msg_id, to_peer).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Forward failed: {e}")));
+                    send_req_error(ui_tx, "Forward failed", &e);
                 }
             }
             _ => {
                 let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
             }
         },
-        Request::SendReaction { id, msg_id, emoji } => match peers.get(&id) {
-            Some((_, peer_ref)) => {
-                if let Err(e) = tg.send_reaction(peer_ref, msg_id, &emoji).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Reaction failed: {e}")));
-                }
-            }
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
-        Request::DownloadDoc { chat_id, msg_id } => {
-            if let Some((_, peer_ref)) = peers.get(&chat_id) {
-                spawn_doc_download(
-                    tg.clone(),
-                    ui_tx.clone(),
-                    downloads.clone(),
-                    chat_id,
-                    *peer_ref,
-                    msg_id,
-                );
-            }
-        }
-        Request::DownloadSticker { chat_id, msg_id } => {
-            if let Some((_, peer_ref)) = peers.get(&chat_id) {
-                spawn_sticker_download(
-                    tg.clone(),
-                    ui_tx.clone(),
-                    downloads.clone(),
-                    chat_id,
-                    *peer_ref,
-                    msg_id,
-                );
-            }
+        Request::SendReaction { id, msg_id, emoji } => {
+            peer_exec(peers, ui_tx, id, "Reaction failed", |p| async move {
+                tg.send_reaction(&p, msg_id, &emoji).await
+            })
+            .await;
         }
         Request::SendSticker {
             id,
             doc_id,
             access_hash,
-        } => match peers.get(&id) {
-            Some((_, peer_ref)) => {
+        } => {
+            if let Some(peer_ref) = lookup_peer(peers, ui_tx, id) {
                 let file_reference = downloads
                     .sticker_refs
                     .lock()
@@ -1693,20 +1479,16 @@ async fn handle_request(
                     .map(|(_, r)| r.clone())
                     .unwrap_or_default();
                 if let Err(e) = tg
-                    .send_sticker(peer_ref, doc_id, access_hash, file_reference, None)
+                    .send_sticker(&peer_ref, doc_id, access_hash, file_reference, None)
                     .await
                 {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
+                    send_req_error(ui_tx, "Send failed", &e);
                 }
             }
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
+        }
         Request::GetStickerSets => match tg.sticker_sets().await {
             Ok(sets) => {
-                // Remember the document references so picker clicks can
-                // re-send the exact sticker.
+                // Remember the document references so picker clicks can re-send.
                 {
                     let mut refs = downloads.sticker_refs.lock().unwrap();
                     refs.clear();
@@ -1729,27 +1511,27 @@ async fn handle_request(
                     })
                     .collect();
                 // Warm every thumbnail in the background; cells show a
-                // placeholder until `StickerThumbReady` streams in.
+                // placeholder until Downloaded streams in.
                 for s in &sets {
                     for d in &s.docs {
-                        spawn_thumb_download(tg.clone(), ui_tx.clone(), downloads.clone(), d.id);
+                        spawn_download(
+                            tg.clone(),
+                            ui_tx.clone(),
+                            downloads.clone(),
+                            DownloadTarget::StickerThumb { doc_id: d.id },
+                            None,
+                        );
                     }
                 }
                 let _ = ui_tx.send(UiMessage::StickerSets(bridge_sets));
             }
-            Err(e) => {
-                let _ = ui_tx.send(UiMessage::Error(format!(
-                    "Could not load sticker packs: {e}"
-                )));
-            }
+            Err(e) => send_req_error(ui_tx, "Could not load sticker packs", &e),
         },
         Request::GetMe => match tg.get_me().await {
             Ok(p) => {
                 let _ = ui_tx.send(UiMessage::MyProfile(p));
             }
-            Err(e) => {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not load profile: {e}")));
-            }
+            Err(e) => send_req_error(ui_tx, "Could not load profile", &e),
         },
         Request::UpdateProfile {
             first_name,
@@ -1757,33 +1539,28 @@ async fn handle_request(
             bio,
         } => {
             if let Err(e) = tg.update_profile(first_name, last_name, bio).await {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not update profile: {e}")));
+                send_req_error(ui_tx, "Could not update profile", &e);
             }
             // Echo the refreshed profile either way (server state is the truth).
             match tg.get_me().await {
                 Ok(p) => {
                     let _ = ui_tx.send(UiMessage::MyProfile(p));
                 }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load profile: {e}")));
-                }
+                Err(e) => send_req_error(ui_tx, "Could not load profile", &e),
             }
         }
         Request::GetSessions => match tg.sessions().await {
             Ok(list) => {
                 let _ = ui_tx.send(UiMessage::Sessions(list));
             }
-            Err(e) => {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not list sessions: {e}")));
-            }
+            Err(e) => send_req_error(ui_tx, "Could not list sessions", &e),
         },
-        Request::RevokeSession { hash } => {
-            if let Err(e) = tg.revoke_session(hash).await {
-                let _ = ui_tx.send(UiMessage::Error(format!("Could not revoke session: {e}")));
-            } else {
+        Request::RevokeSession { hash } => match tg.revoke_session(hash).await {
+            Ok(()) => {
                 let _ = ui_tx.send(UiMessage::SessionRevoked { hash });
             }
-        }
+            Err(e) => send_req_error(ui_tx, "Could not revoke session", &e),
+        },
         Request::ClearCache => {
             clear_cache_dirs();
             let _ = ui_tx.send(UiMessage::CacheCleared {
@@ -1791,18 +1568,13 @@ async fn handle_request(
             });
         }
         Request::LogOut => {
-            // Best-effort server-side logout; the local session is dropped
-            // either way so the next launch starts from the sign-in screen.
+            // Best-effort server-side logout; local session is dropped either way.
             let _ = tg.log_out().await;
             purge_session_file();
-            // NOTE(limitation): the running MTProto connection stays alive
-            // until the next app launch (no runtime re-init yet); pushes may
-            // still arrive while the UI shows the sign-in screen.
             let _ = ui_tx.send(UiMessage::LoggedOut);
         }
         Request::Search { id, query } => {
             if query.is_empty() {
-                // Nothing typed: clear the results instead of listing "all".
                 let _ = ui_tx.send(UiMessage::SearchResults {
                     id,
                     query: String::new(),
@@ -1810,16 +1582,9 @@ async fn handle_request(
                 });
                 return;
             }
-            let from = if let Some(chat_id) = id {
-                peers
-                    .get(&chat_id)
-                    .map(|(title, peer_ref)| (chat_id, title.clone(), Some(*peer_ref)))
-            } else {
-                None
-            };
+            let from = id.and_then(|cid| peers.get(&cid).map(|(t, p)| (cid, t.clone(), *p)));
             let hits = match from {
-                // In-chat search.
-                Some((chat_id, title, Some(peer_ref))) => {
+                Some((chat_id, title, peer_ref)) => {
                     match tg.search_chat(&peer_ref, &query, SEARCH_LIMIT).await {
                         Ok(hits) => hits
                             .into_iter()
@@ -1830,87 +1595,69 @@ async fn handle_request(
                             })
                             .collect(),
                         Err(e) => {
-                            let _ = ui_tx.send(UiMessage::Error(format!("Search failed: {e}")));
+                            send_req_error(ui_tx, "Search failed", &e);
                             return;
                         }
                     }
                 }
-                // Global search.
-                _ => match tg.search_global(&query, SEARCH_LIMIT).await {
+                None => match tg.search_global(&query, SEARCH_LIMIT).await {
                     Ok(hits) => hits
                         .into_iter()
-                        .map(|g| {
-                            let chat_title = peers
+                        .map(|g| SearchHit {
+                            chat_id: g.peer_id,
+                            chat_title: peers
                                 .get(&g.peer_id)
                                 .map(|(t, _)| t.clone())
-                                .unwrap_or_else(|| "Chat".to_string());
-                            SearchHit {
-                                chat_id: g.peer_id,
-                                chat_title,
-                                row: msg_row_from_info(g.msg, g.peer_id, downloads, peers),
-                            }
+                                .unwrap_or_else(|| "Chat".to_string()),
+                            row: msg_row_from_info(g.msg, g.peer_id, downloads, peers),
                         })
                         .collect(),
                     Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Search failed: {e}")));
+                        send_req_error(ui_tx, "Search failed", &e);
                         return;
                     }
                 },
             };
             let _ = ui_tx.send(UiMessage::SearchResults { id, query, hits });
         }
-        Request::EditMessage { id, msg_id, text } => match peers.get(&id) {
-            Some((_, peer_ref)) => {
-                if let Err(e) = tg.edit_message(peer_ref, msg_id, &text).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Edit failed: {e}")));
-                }
-            }
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
-        Request::DeleteMessage { id, msg_id } => match peers.get(&id) {
-            Some((_, peer_ref)) => {
-                if let Err(e) = tg.delete_message(peer_ref, msg_id).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Delete failed: {e}")));
-                }
-            }
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
-        Request::PinMessage { id, msg_id, pin } => match peers.get(&id) {
-            Some((_, peer_ref)) => {
-                let res = if pin {
-                    tg.pin_message(peer_ref, msg_id).await
-                } else {
-                    tg.unpin_message(peer_ref, msg_id).await
-                };
-                match res {
-                    Ok(()) => {
-                        let _ = ui_tx.send(UiMessage::PinnedMessage {
-                            chat_id: id,
-                            msg_id: pin.then_some(msg_id),
-                        });
+        Request::EditMessage { id, msg_id, text } => {
+            peer_exec(peers, ui_tx, id, "Edit failed", |p| async move {
+                tg.edit_message(&p, msg_id, &text).await
+            })
+            .await;
+        }
+        Request::DeleteMessage { id, msg_id } => {
+            peer_exec(peers, ui_tx, id, "Delete failed", |p| async move {
+                tg.delete_message(&p, msg_id).await
+            })
+            .await;
+        }
+        Request::PinMessage { id, msg_id, pin } => {
+            peer_fetch(
+                peers,
+                ui_tx,
+                id,
+                "Pin failed",
+                |p| async move {
+                    if pin {
+                        tg.pin_message(&p, msg_id).await
+                    } else {
+                        tg.unpin_message(&p, msg_id).await
                     }
-                    Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!("Pin failed: {e}")));
-                    }
-                }
-            }
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
+                },
+                |_| UiMessage::PinnedMessage {
+                    chat_id: id,
+                    msg_id: pin.then_some(msg_id),
+                },
+            )
+            .await;
+        }
         Request::CreateChannel {
             title,
             about,
             megagroup,
             members,
         } => {
-            // Groups with picked members go through messages.createChat
-            // (initial invites); everything else — and any failed invite —
-            // creates a channel/supergroup via channels.createChannel.
             let result: anyhow::Result<i64> = if megagroup {
                 let refs: Vec<PeerRef> = members
                     .iter()
@@ -1929,13 +1676,10 @@ async fn handle_request(
             };
             match result {
                 Ok(id) => {
-                    // The new chat must be resolvable before the UI opens it.
                     let _ = refresh_dialogs(tg, ui_tx, peers).await;
                     let _ = ui_tx.send(UiMessage::ChatCreated { id });
                 }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not create chat: {e}")));
-                }
+                Err(e) => send_req_error(ui_tx, "Could not create chat", &e),
             }
         }
         Request::LeaveChat { id } | Request::DeleteChat { id } => {
@@ -1946,197 +1690,121 @@ async fn handle_request(
             match result {
                 Ok(()) => {
                     peers.remove(&id);
-                    // Keep the list in sync (subtitle/date of the gone chat).
                     let _ = refresh_dialogs(tg, ui_tx, peers).await;
                     let _ = ui_tx.send(UiMessage::ChatGone { id });
                 }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not remove the chat: {e}")));
-                }
+                Err(e) => send_req_error(ui_tx, "Could not remove the chat", &e),
             }
         }
-        Request::EditChatTitle { id, title } => match peers.get(&id) {
-            Some((_, peer_ref)) => match tg.edit_chat_title(peer_ref, &title).await {
-                Ok(()) => {
-                    // Refreshed list carries the new title.
-                    let _ = refresh_dialogs(tg, ui_tx, peers).await;
-                }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Rename failed: {e}")));
-                }
-            },
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
+        Request::EditChatTitle { id, title } => {
+            if peer_exec(peers, ui_tx, id, "Rename failed", |p| async move {
+                tg.edit_chat_title(&p, &title).await
+            })
+            .await
+            {
+                let _ = refresh_dialogs(tg, ui_tx, peers).await;
             }
-        },
-        Request::GetChatInfo { id } => match peers.get(&id) {
-            Some((_, peer_ref)) => match tg.get_chat_detail(peer_ref).await {
-                Ok(detail) => {
-                    let _ = ui_tx.send(UiMessage::ChatInfo(detail));
-                }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load info: {e}")));
-                }
-            },
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
+        }
+        Request::GetChatInfo { id } => {
+            peer_fetch(peers, ui_tx, id, "Could not load info", |p| async move {
+                tg.get_chat_detail(&p).await
+            }, UiMessage::ChatInfo)
+            .await;
+        }
         Request::SetMuted { id, muted } => {
             if let Some((_, peer_ref)) = peers.get(&id) {
                 if let Err(e) = tg.set_muted(peer_ref, muted).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not update mute: {e}")));
+                    send_req_error(ui_tx, "Could not update mute", &e);
                 }
             }
         }
         Request::SetBlocked { id, blocked } => {
             if let Some((_, peer_ref)) = peers.get(&id) {
-                let res = if blocked {
-                    tg.block_user(peer_ref).await
-                } else {
-                    tg.unblock_user(peer_ref).await
-                };
-                if let Err(e) = res {
-                    let _ = ui_tx.send(UiMessage::Error(format!(
-                        "Could not update block status: {e}"
-                    )));
+                if let Err(e) = tg.set_blocked(peer_ref, blocked).await {
+                    send_req_error(ui_tx, "Could not update block status", &e);
                 }
             }
         }
-        Request::GetPrivacy { key } => {
-            match tg.get_privacy(key).await {
-                Ok(preset) => {
-                    let _ = ui_tx.send(UiMessage::Privacy { key, preset });
-                }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!(
-                        "Could not read privacy setting: {e}"
-                    )));
-                }
+        Request::GetPrivacy { key } => match tg.get_privacy(key).await {
+            Ok(preset) => {
+                let _ = ui_tx.send(UiMessage::Privacy { key, preset });
             }
-        }
+            Err(e) => send_req_error(ui_tx, "Could not read privacy setting", &e),
+        },
         Request::SetPrivacy { key, preset } => {
             if let Err(e) = tg.set_privacy(key, preset).await {
-                let _ = ui_tx.send(UiMessage::Error(format!(
-                    "Could not update privacy setting: {e}"
-                )));
+                send_req_error(ui_tx, "Could not update privacy setting", &e);
             }
         }
-        Request::GetParticipants { id } => match peers.get(&id) {
-            Some((_, peer_ref)) => match tg.get_participants(peer_ref, 200).await {
-                Ok(rows) => {
-                    // The UI hides admin actions on yourself; resolve the
-                    // self id once per session (best effort — without it the
-                    // menu simply stays available on every row).
-                    if self_id.is_none() {
-                        *self_id = tg.self_user_id().await.ok();
-                        if let Some(sid) = *self_id {
-                            let _ = ui_tx.send(UiMessage::MemberSelfId { id: sid });
+        Request::GetParticipants { id } => {
+            if let Some(peer_ref) = lookup_peer(peers, ui_tx, id) {
+                match tg.get_participants(&peer_ref, 200).await {
+                    Ok(rows) => {
+                        if self_id.is_none() {
+                            *self_id = tg.self_user_id().await.ok();
+                            if let Some(sid) = *self_id {
+                                let _ = ui_tx.send(UiMessage::MemberSelfId { id: sid });
+                            }
+                        }
+                        let _ = ui_tx.send(UiMessage::Participants(rows));
+                    }
+                    Err(e) => send_req_error(ui_tx, "Could not load members", &e),
+                }
+            }
+        }
+        Request::KickParticipant { id, user_id } => {
+            peer_fetch(
+                peers,
+                ui_tx,
+                id,
+                "Kick failed",
+                |p| async move { tg.kick_participant(&p, user_id).await },
+                |_| UiMessage::ParticipantKicked { user_id },
+            )
+            .await;
+        }
+        Request::AdminMember { id, user_id, action } => {
+            let err_label = format!("{} failed", action.label());
+            peer_fetch(
+                peers,
+                ui_tx,
+                id,
+                &err_label,
+                |p| async move {
+                    match action {
+                        AdminAction::Promote | AdminAction::Demote => {
+                            tg.set_admin(&p, user_id, action == AdminAction::Promote).await
+                        }
+                        AdminAction::Ban | AdminAction::Remove => {
+                            tg.ban_member(&p, user_id, action == AdminAction::Remove).await
                         }
                     }
-                    let _ = ui_tx.send(UiMessage::Participants(rows));
-                }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not load members: {e}")));
-                }
-            },
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
-        Request::KickParticipant { id, user_id } => match peers.get(&id) {
-            Some((_, peer_ref)) => match tg.kick_participant(peer_ref, user_id).await {
-                Ok(()) => {
-                    let _ = ui_tx.send(UiMessage::ParticipantKicked { user_id });
-                }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Kick failed: {e}")));
-                }
-            },
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
-        Request::AdminPromote { id, user_id } | Request::AdminDemote { id, user_id } => {
-            let promote = matches!(req, Request::AdminPromote { .. });
-            let result = match peers.get(&id) {
-                Some((_, peer_ref)) => {
-                    if promote {
-                        tg.promote_admin(peer_ref, user_id).await
-                    } else {
-                        tg.demote_admin(peer_ref, user_id).await
-                    }
-                }
-                None => Err(anyhow::anyhow!("unknown chat")),
-            };
-            match result {
-                Ok(()) => {
-                    let _ = ui_tx.send(UiMessage::MemberUpdated {
-                        chat_id: id,
-                        user_id,
-                    });
-                }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(if promote {
-                        format!("Promote failed: {e}")
-                    } else {
-                        format!("Demote failed: {e}")
-                    }));
-                }
-            }
+                },
+                |_| UiMessage::MemberUpdated { chat_id: id, user_id },
+            )
+            .await;
         }
-        Request::AdminBan {
-            id,
-            user_id,
-            kick_only,
-        } => match peers.get(&id) {
-            Some((_, peer_ref)) => match tg.ban_member(peer_ref, user_id, kick_only).await {
-                Ok(()) => {
-                    let _ = ui_tx.send(UiMessage::MemberUpdated {
-                        chat_id: id,
-                        user_id,
-                    });
-                }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(if kick_only {
-                        format!("Remove failed: {e}")
-                    } else {
-                        format!("Ban failed: {e}")
-                    }));
-                }
-            },
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
-        Request::GetTopics { id } => match peers.get(&id) {
-            Some((_, peer_ref)) => {
-                let forum = tg.is_forum(peer_ref).await.unwrap_or(false);
+        Request::GetTopics { id } => {
+            if let Some(peer_ref) = lookup_peer(peers, ui_tx, id) {
+                let forum = tg.is_forum(&peer_ref).await.unwrap_or(false);
                 let topics = if forum {
-                    tg.get_topics(peer_ref).await.unwrap_or_default()
+                    tg.get_topics(&peer_ref).await.unwrap_or_default()
                 } else {
                     Vec::new()
                 };
-                let _ = ui_tx.send(UiMessage::Topics {
-                    id,
-                    is_forum: forum,
-                    topics,
-                });
+                let _ = ui_tx.send(UiMessage::Topics { id, is_forum: forum, topics });
             }
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
-        Request::GetTopicMessages { id, topic_root } => match peers.get(&id) {
-            Some((_, peer_ref)) => {
-                let msgs = tg
-                    .get_topic_messages(peer_ref, topic_root, MESSAGE_LIMIT)
-                    .await;
-                match msgs {
+        }
+        Request::GetTopicMessages { id, topic_root } => {
+            if let Some(peer_ref) = lookup_peer(peers, ui_tx, id) {
+                match tg
+                    .get_topic_messages(&peer_ref, topic_root, MESSAGE_LIMIT)
+                    .await
+                {
                     Ok(msgs) => {
-                        let rows: Vec<MsgRow> = msgs
-                            .iter()
-                            .map(|m| msg_row_from_info(m.clone(), id, downloads, peers))
+                        let rows = msgs
+                            .into_iter()
+                            .map(|m| msg_row_from_info(m, id, downloads, peers))
                             .collect();
                         let _ = ui_tx.send(UiMessage::TopicMessages {
                             id,
@@ -2144,57 +1812,38 @@ async fn handle_request(
                             rows,
                         });
                     }
-                    Err(e) => {
-                        let _ = ui_tx.send(UiMessage::Error(format!(
-                            "Could not load topic: {e}"
-                        )));
-                    }
+                    Err(e) => send_req_error(ui_tx, "Could not load topic", &e),
                 }
             }
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
-        Request::CreateTopic { id, title } => match peers.get(&id) {
-            Some((_, peer_ref)) => match tg.create_topic(peer_ref, &title).await {
-                Ok(parsed) => {
-                    // The refreshed list is the server truth; the parsed
-                    // service message (when present) selects the new chip.
-                    let topics = tg.get_topics(peer_ref).await.unwrap_or_default();
-                    let _ = ui_tx.send(UiMessage::Topics {
-                        id,
-                        is_forum: true,
-                        topics,
-                    });
-                    if let Some(t) = parsed {
-                        let _ = ui_tx.send(UiMessage::TopicCreated {
-                            chat_id: id,
-                            topic: t,
+        }
+        Request::CreateTopic { id, title } => {
+            if let Some(peer_ref) = lookup_peer(peers, ui_tx, id) {
+                match tg.create_topic(&peer_ref, &title).await {
+                    Ok(parsed) => {
+                        let topics = tg.get_topics(&peer_ref).await.unwrap_or_default();
+                        let _ = ui_tx.send(UiMessage::Topics {
+                            id,
+                            is_forum: true,
+                            topics,
                         });
+                        if let Some(t) = parsed {
+                            let _ = ui_tx.send(UiMessage::TopicCreated { chat_id: id, topic: t });
+                        }
                     }
+                    Err(e) => send_req_error(ui_tx, "Could not create topic", &e),
                 }
-                Err(e) => {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Could not create topic: {e}")));
-                }
-            },
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
             }
-        },
+        }
         Request::SendTopicMessage {
             id,
             text,
             topic_root,
-        } => match peers.get(&id) {
-            Some((_, peer_ref)) => {
-                if let Err(e) = tg.send_to_topic(peer_ref, &text, topic_root).await {
-                    let _ = ui_tx.send(UiMessage::Error(format!("Send failed: {e}")));
-                }
-            }
-            None => {
-                let _ = ui_tx.send(UiMessage::Error("Unknown chat".to_string()));
-            }
-        },
+        } => {
+            peer_exec(peers, ui_tx, id, "Send failed", |p| async move {
+                tg.send_to_topic(&p, &text, topic_root).await
+            })
+            .await;
+        }
         Request::LoginPhone { .. }
         | Request::LoginCode { .. }
         | Request::LoginPassword { .. }
@@ -2228,46 +1877,115 @@ fn spawn_avatar(
     });
 }
 
-/// Spawns a background download of a message's photo thumbnail (cached), and
-/// records the on-disk path so periodic refreshes keep showing it.
-fn spawn_photo(
+/// One cached background download for any message media or picker thumbnail;
+/// reports completion once via [`UiMessage::Downloaded`].
+fn spawn_download(
     tg: Arc<Telegram>,
     ui_tx: mpsc::UnboundedSender<UiMessage>,
     downloads: Arc<Downloads>,
-    chat_id: i64,
-    peer_ref: PeerRef,
-    msg_id: i32,
+    target: DownloadTarget,
+    peer_ref: Option<PeerRef>,
 ) {
-    if downloads
-        .photos
-        .lock()
-        .unwrap()
-        .contains_key(&(chat_id, msg_id))
-    {
+    if downloads.paths.lock().unwrap().contains_key(&target) {
         return;
     }
-    tokio::spawn(async move {
-        let _permit = downloads
-            .sem
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("download semaphore");
-        let dir = cache_dir().join("media").join(chat_id.to_string());
-        let path = match tg.download_photo(&peer_ref, msg_id, &dir).await {
-            Ok(Some(p)) => {
-                let p = p.to_string_lossy().into_owned();
-                downloads.insert(chat_id, msg_id, p.clone());
-                Some(p)
+    // Picker thumbnails need their stored doc reference; bail before spawning.
+    let thumb_ref = match target {
+        DownloadTarget::StickerThumb { doc_id } => {
+            match downloads.sticker_refs.lock().unwrap().get(&doc_id) {
+                Some((h, r)) => Some((*h, r.clone())),
+                None => {
+                    eprintln!("sticker thumb {doc_id}: no stored reference");
+                    return;
+                }
             }
-            _ => None,
+        }
+        _ => None,
+    };
+    tokio::spawn(async move {
+        // User-initiated docs and picker thumbs bypass the background prefetch queue.
+        let sem = if matches!(
+            target,
+            DownloadTarget::Doc { .. } | DownloadTarget::StickerThumb { .. }
+        ) {
+            &downloads.thumb_sem
+        } else {
+            &downloads.sem
         };
-        let _ = ui_tx.send(UiMessage::PhotoReady {
-            chat_id,
-            msg_id,
-            path,
-        });
+        let _permit = sem.clone().acquire_owned().await.expect("download semaphore");
+        let dir = match target {
+            DownloadTarget::Photo { chat_id, .. } | DownloadTarget::Doc { chat_id, .. } => {
+                cache_dir().join("media").join(chat_id.to_string())
+            }
+            DownloadTarget::Sticker { chat_id, .. } => {
+                cache_dir().join("stickers").join(chat_id.to_string())
+            }
+            DownloadTarget::StickerThumb { .. } => cache_dir().join("stickers").join("thumbs"),
+        };
+        let result = match target {
+            DownloadTarget::Photo { msg_id, .. } => {
+                tg.download_photo(&peer_ref.expect("photo peer"), msg_id, &dir).await
+            }
+            DownloadTarget::Doc { msg_id, .. } => {
+                tg.download_document(&peer_ref.expect("doc peer"), msg_id, &dir).await
+            }
+            DownloadTarget::Sticker { msg_id, .. } => {
+                tg.download_sticker(&peer_ref.expect("sticker peer"), msg_id, &dir).await
+            }
+            DownloadTarget::StickerThumb { doc_id } => {
+                let (hash, r) = thumb_ref.expect("thumb_ref checked above");
+                tg.download_sticker_doc(doc_id, hash, r, &dir).await
+            }
+        };
+        let path = match result {
+            Ok(Some(p)) => {
+                let s = p.to_string_lossy().into_owned();
+                downloads
+                    .paths
+                    .lock()
+                    .unwrap()
+                    .insert(target, s.clone());
+                Some(s)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!("download {target:?} failed: {e:#}");
+                None
+            }
+        };
+        let _ = ui_tx.send(UiMessage::Downloaded { target, path });
     });
+}
+
+/// Warms cached photo and sticker images for freshly loaded history rows.
+fn prefetch_media(
+    tg: &Arc<Telegram>,
+    ui_tx: &mpsc::UnboundedSender<UiMessage>,
+    downloads: &Arc<Downloads>,
+    chat_id: i64,
+    peer_ref: PeerRef,
+    rows: &[MsgRow],
+) {
+    for m in rows {
+        if m.photo.is_some() {
+            spawn_download(
+                tg.clone(),
+                ui_tx.clone(),
+                downloads.clone(),
+                DownloadTarget::Photo { chat_id, msg_id: m.id },
+                Some(peer_ref),
+            );
+        }
+        if m.sticker.is_some() {
+            spawn_download(
+                tg.clone(),
+                ui_tx.clone(),
+                downloads.clone(),
+                DownloadTarget::Sticker { chat_id, msg_id: m.id },
+                Some(peer_ref),
+            );
+        }
+    }
 }
 
 /// Spawns a background media upload + send, reporting progress to the UI
@@ -2333,145 +2051,6 @@ fn spawn_upload(
     });
 }
 
-/// Spawns a background document download (cached), reporting the on-disk path.
-fn spawn_doc_download(
-    tg: Arc<Telegram>,
-    ui_tx: mpsc::UnboundedSender<UiMessage>,
-    downloads: Arc<Downloads>,
-    chat_id: i64,
-    peer_ref: PeerRef,
-    msg_id: i32,
-) {
-    if downloads
-        .docs
-        .lock()
-        .unwrap()
-        .contains_key(&(chat_id, msg_id))
-    {
-        return;
-    }
-    // User-initiated (a click on the voice/file card): use the fast budget
-    // so it never queues behind the startup media backlog.
-    tokio::spawn(async move {
-        let _permit = downloads
-            .thumb_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("download semaphore");
-        let dir = cache_dir().join("media").join(chat_id.to_string());
-        let path = match tg.download_document(&peer_ref, msg_id, &dir).await {
-            Ok(Some(p)) => {
-                let p = p.to_string_lossy().into_owned();
-                downloads.insert_doc(chat_id, msg_id, p.clone());
-                Some(p)
-            }
-            Ok(None) => {
-                eprintln!("doc download {chat_id}/{msg_id}: nothing to download");
-                None
-            }
-            Err(e) => {
-                eprintln!("doc download {chat_id}/{msg_id} failed: {e:#}");
-                None
-            }
-        };
-        let _ = ui_tx.send(UiMessage::DocReady {
-            chat_id,
-            msg_id,
-            path,
-        });
-    });
-}
-
-/// Spawns a background sticker download for a message (cached), reporting the
-/// on-disk path through [`UiMessage::StickerPathReady`].
-fn spawn_sticker_download(
-    tg: Arc<Telegram>,
-    ui_tx: mpsc::UnboundedSender<UiMessage>,
-    downloads: Arc<Downloads>,
-    chat_id: i64,
-    peer_ref: PeerRef,
-    msg_id: i32,
-) {
-    if downloads
-        .stickers
-        .lock()
-        .unwrap()
-        .contains_key(&(chat_id, msg_id))
-    {
-        return;
-    }
-    tokio::spawn(async move {
-        let _permit = downloads
-            .sem
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("download semaphore");
-        let dir = cache_dir().join("stickers").join(chat_id.to_string());
-        let path = match tg.download_sticker(&peer_ref, msg_id, &dir).await {
-            Ok(Some(p)) => {
-                let p = p.to_string_lossy().into_owned();
-                downloads.insert_sticker(chat_id, msg_id, p.clone());
-                Some(p)
-            }
-            _ => None,
-        };
-        let _ = ui_tx.send(UiMessage::StickerPathReady {
-            chat_id,
-            msg_id,
-            path,
-        });
-    });
-}
-
-/// Spawns a background picker-thumbnail download by document reference
-/// (cached), reporting the on-disk path via [`UiMessage::StickerThumbReady`].
-fn spawn_thumb_download(
-    tg: Arc<Telegram>,
-    ui_tx: mpsc::UnboundedSender<UiMessage>,
-    downloads: Arc<Downloads>,
-    doc_id: i64,
-) {
-    if downloads.thumbs.lock().unwrap().contains_key(&doc_id) {
-        return;
-    }
-    let (access_hash, file_reference) = match downloads.sticker_refs.lock().unwrap().get(&doc_id) {
-        Some((h, r)) => (*h, r.clone()),
-        None => {
-            eprintln!("sticker thumb {doc_id}: no stored reference");
-            return;
-        }
-    };
-    tokio::spawn(async move {
-        let _permit = downloads
-            .thumb_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("download semaphore");
-        let dir = cache_dir().join("stickers").join("thumbs");
-        let path = match tg
-            .download_sticker_doc(doc_id, access_hash, file_reference, &dir)
-            .await
-        {
-            Ok(Some(p)) => {
-                let p = p.to_string_lossy().into_owned();
-                downloads.thumbs.lock().unwrap().insert(doc_id, p.clone());
-                Some(p)
-            }
-            Ok(None) => {
-                eprintln!("sticker thumb {doc_id}: no decodable payload");
-                None
-            }
-            Err(e) => {
-                eprintln!("sticker thumb {doc_id}: download failed: {e:#}");
-                None
-            }
-        };
-        let _ = ui_tx.send(UiMessage::StickerThumbReady { doc_id, path });
-    });
-}
 
 /// Sends a desktop notification for a new message, unless it lands in the
 /// currently open chat (that's visible already). Best-effort: any

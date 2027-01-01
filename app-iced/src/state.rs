@@ -2,9 +2,10 @@
 //! here: `update` turns `Message`s into state changes + `Request`s, exactly
 //! like the custom `ui` crate's `UiState`, so it can be unit tested headlessly.
 
+pub use crate::bridge::AdminAction;
 use crate::bridge::{
-    ChatDetail, ChatRow, DocMeta, MsgRow, MyProfile, ParticipantRow, Request, SearchHit,
-    SessionInfo, StickerMeta, StickerSetBridge, UiMessage,
+    ChatDetail, ChatRow, DocMeta, DownloadTarget, MsgRow, MyProfile, ParticipantRow, Request,
+    SearchHit, SessionInfo, StickerMeta, StickerSetBridge, UiMessage,
 };
 
 // ---------------------------------------------------------------------------
@@ -206,14 +207,6 @@ pub enum ConfirmKind {
     Delete,
 }
 
-/// Destructive member-admin action awaiting its inline Yes/No confirmation
-/// (info panel member rows).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdminConfirm {
-    /// Ban the member forever (cannot rejoin).
-    Ban,
-    /// Remove the member from the group (may rejoin).
-    Remove,
 /// Composer "send later" popover: closed, preset list, or custom date editor.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ScheduleUi {
@@ -223,18 +216,8 @@ pub enum ScheduleUi {
     Custom { input: String },
 }
 
-/// One admin action offered by a member row's context menu.
 /// Exclusively-open action UI on the info panel's member rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdminAction {
-    /// Grant every admin right.
-    Promote,
-    /// Revoke every admin right.
-    Demote,
-    /// Ban the member forever.
-    Ban,
-    /// Remove the member (kick only).
-    Remove,
 pub enum MemberPopup {
     /// Inline kick confirmation armed for this member.
     Kick(i64),
@@ -453,12 +436,8 @@ pub struct State {
     pub chat_info: Option<ChatDetail>,
     /// Members of the open group/channel (info panel).
     pub participants: Vec<ParticipantRow>,
-    /// Member id awaiting kick confirmation (inline Yes/No on its row).
-    pub kick_confirm: Option<i64>,
-    /// Member id whose admin context menu is open (right-click on a row).
-    pub admin_menu: Option<i64>,
-    /// Destructive admin action pending confirmation: (kind, member id).
-    pub admin_confirm: Option<(AdminConfirm, i64)>,
+    /// Open member-row popup (menu / kick or admin confirmation).
+    pub member_popup: Option<MemberPopup>,
     /// Bot-api id of the signed-in user (`MemberSelfId`); admin actions
     /// never apply to yourself.
     pub admin_self_id: Option<i64>,
@@ -977,48 +956,13 @@ impl State {
                     }
                 }
             }
-            UiMessage::NewMessage {
-                chat_id,
-                id,
-                text,
-                code,
-                date,
-                out,
-                photo,
-                doc,
-                sticker,
-                reply_to,
-                reply_to_top,
-                forwarded_from,
-                sender_name,
-                sender_id,
-                reactions,
-            } => {
+            UiMessage::NewMessage { chat_id, row } => {
+                let (id, date, out) = (row.id, row.date, row.out);
                 // Open chat? Merge the message (dedupe the optimistic local
                 // send, which is tagged id=0) into the full history, then
                 // mirror it into the topic-filtered view when it belongs.
                 if self.open_chat == Some(chat_id) {
                     self.loading = false;
-                    // Merge into the full history first; the topic-filtered
-                    // view then mirrors the stored row when it belongs to
-                    // the selected thread.
-                    let row = MsgRow {
-                        id,
-                        text,
-                        code,
-                        date,
-                        out,
-                        photo,
-                        doc,
-                        sticker,
-                        reply_to,
-                        reply_to_top,
-                        forwarded_from,
-                        sender_name,
-                        sender_id,
-                        reactions,
-                        ..MsgRow::text(0, "", 0, false)
-                    };
                     Self::merge_new_message(&mut self.topic_all_messages, row);
                     let stored = self.topic_all_messages.iter().find(|m| m.id == id).cloned();
                     let needs_sticker = stored.as_ref().is_some_and(|m| {
@@ -1038,19 +982,13 @@ impl State {
                     // arrived row needs a request; rescanning the backlog used
                     // to reissue downloads for every missing historical file.
                     if needs_sticker {
-                        let _ = self.req_tx.send(Request::DownloadSticker {
-                            chat_id,
-                            msg_id: id,
-                        });
+                        let _ = self.req_tx.send(Request::DownloadMedia(
+                            DownloadTarget::Sticker { chat_id, msg_id: id },
+                        ));
                     }
                     self.scroll_to_bottom = true;
                     if !out {
                         self.typing = false;
-                        // MarkRead is only sent once, on open. Without this,
-                        // a message that arrives while the chat is already
-                        // open is merged into the view but never marked read
-                        // server-side — the sender's read receipt only updates
-                        // after closing and reopening the chat.
                         let _ = self.req_tx.send(Request::MarkRead { id: chat_id });
                     }
                     self.invalidate_layout();
@@ -1058,11 +996,11 @@ impl State {
                 }
                 // Otherwise: update the list row (preview + unread only for
                 // incoming messages).
-                if let Some(row) = self.dialogs.iter_mut().find(|r| r.id == chat_id) {
-                    row.subtitle = preview_text(&text, &photo, &doc, &sticker);
-                    row.date = date;
+                if let Some(d) = self.dialogs.iter_mut().find(|r| r.id == chat_id) {
+                    d.subtitle = preview_text(&row.text, &row.photo, &row.doc, &row.sticker);
+                    d.date = date;
                     if !out {
-                        row.unread += 1;
+                        d.unread += 1;
                     }
                     self.refresh_dialog_short(chat_id);
                 }
@@ -1155,57 +1093,27 @@ impl State {
                     }
                 }
             }
-            UiMessage::PhotoReady {
-                chat_id,
-                msg_id,
-                path,
-            } => {
-                if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
-                        if m.id == msg_id {
-                            m.photo_path = path;
-                            break;
-                        }
-                    }
-                }
-            }
-            UiMessage::DocReady {
-                chat_id,
-                msg_id,
-                path,
-            } => {
-                if self.open_chat == Some(chat_id) {
-                    let downloaded = path.clone();
-                    for m in &mut self.messages {
-                        if m.id == msg_id {
-                            m.doc_path = downloaded.clone();
-                            break;
-                        }
-                    }
+            UiMessage::Downloaded { target, path } => match target {
+                DownloadTarget::StickerThumb { doc_id } => {
                     if let Some(p) = path {
-                        self.doc_downloaded(chat_id, msg_id, &p);
+                        self.sticker_thumbs.insert(doc_id, p);
                     }
                 }
-            }
-            UiMessage::StickerPathReady {
-                chat_id,
-                msg_id,
-                path,
-            } => {
-                if self.open_chat == Some(chat_id) {
-                    for m in &mut self.messages {
-                        if m.id == msg_id {
-                            m.sticker_path = path;
-                            break;
+                DownloadTarget::Photo { chat_id, msg_id } => {
+                    self.set_row_download(chat_id, msg_id, path, |m, p| m.photo_path = p);
+                }
+                DownloadTarget::Doc { chat_id, msg_id } => {
+                    self.set_row_download(chat_id, msg_id, path.clone(), |m, p| m.doc_path = p);
+                    if let Some(p) = path {
+                        if self.open_chat == Some(chat_id) {
+                            self.doc_downloaded(chat_id, msg_id, &p);
                         }
                     }
                 }
-            }
-            UiMessage::StickerThumbReady { doc_id, path } => {
-                if let Some(p) = path {
-                    self.sticker_thumbs.insert(doc_id, p);
+                DownloadTarget::Sticker { chat_id, msg_id } => {
+                    self.set_row_download(chat_id, msg_id, path, |m, p| m.sticker_path = p);
                 }
-            }
+            },
             UiMessage::StickerSets(sets) => {
                 // Only refresh when the picker still wants them (stale
                 // responses after a close are dropped).
@@ -1437,6 +1345,20 @@ impl State {
         }
     }
 
+    fn set_row_download(
+        &mut self,
+        chat_id: i64,
+        msg_id: i32,
+        path: Option<String>,
+        set: impl FnOnce(&mut MsgRow, Option<String>),
+    ) {
+        if self.open_chat == Some(chat_id) {
+            if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+                set(m, path);
+            }
+        }
+    }
+
     /// A message item clicked (left). If a context menu is open, the click
     /// hits the menu instead of the message behind it.
     pub fn click(&mut self, row: usize) {
@@ -1467,10 +1389,10 @@ impl State {
                     }
                 }
                 None => {
-                    let _ = self.req_tx.send(Request::DownloadDoc {
-                        chat_id: self.open_chat.unwrap_or(0),
-                        msg_id,
-                    });
+                    let chat_id = self.open_chat.unwrap_or(0);
+                    let _ = self
+                        .req_tx
+                        .send(Request::DownloadMedia(DownloadTarget::Doc { chat_id, msg_id }));
                 }
             }
             return;
@@ -1556,7 +1478,7 @@ impl State {
         }
     }
 
-    /// Resolves a `DocReady` for a voice note into playable state (and starts
+    /// Resolves a finished document download for a voice note (and starts
     /// playback automatically, matching Telegram: click a voice note → it
     /// downloads + plays).
     fn doc_downloaded(&mut self, chat_id: i64, msg_id: i32, path: &str) {
@@ -2189,22 +2111,14 @@ impl State {
                 let Some(id) = self.open_chat else {
                     return;
                 };
-                let req = match action {
-                    AdminAction::Promote => Request::AdminPromote { id, user_id },
-                    _ => Request::AdminDemote { id, user_id },
-                };
-                let _ = self.req_tx.send(req);
+                let _ = self.req_tx.send(Request::AdminMember { id, user_id, action });
             }
             AdminAction::Ban | AdminAction::Remove => {
-                if self.participants.iter().any(|p| p.id == user_id) {
-                    let kind = if action == AdminAction::Ban {
-                        AdminConfirm::Ban
-                    } else {
-                        AdminConfirm::Remove
-                    };
-                    self.admin_confirm = Some((kind, user_id));
-                }
-                self.admin_menu = None;
+                self.member_popup = self
+                    .participants
+                    .iter()
+                    .any(|p| p.id == user_id)
+                    .then_some(MemberPopup::AdminConfirm { action, user_id });
             }
         }
     }
@@ -2212,24 +2126,13 @@ impl State {
     /// Confirms the pending ban/remove: sends the request; the
     /// `MemberUpdated` echo refreshes the member list.
     pub fn admin_confirmed(&mut self) {
-        let Some((kind, user_id)) = self.admin_confirm.take() else {
+        let Some(MemberPopup::AdminConfirm { action, user_id }) = self.member_popup.take() else {
             return;
         };
         let Some(id) = self.open_chat else {
             return;
         };
-        let _ = self.req_tx.send(match kind {
-            AdminConfirm::Ban => Request::AdminBan {
-                id,
-                user_id,
-                kick_only: false,
-            },
-            AdminConfirm::Remove => Request::AdminBan {
-                id,
-                user_id,
-                kick_only: true,
-            },
-        });
+        let _ = self.req_tx.send(Request::AdminMember { id, user_id, action });
     }
 
     // -----------------------------------------------------------------
@@ -2283,9 +2186,15 @@ impl State {
             m.photo = optimistic.photo.or(m.photo.take());
             m.doc = optimistic.doc.or(m.doc.take());
             m.sticker = optimistic.sticker.or(m.sticker.take());
-            m.photo_path = optimistic.photo_path;
-            m.doc_path = optimistic.doc_path;
-            m.sticker_path = optimistic.sticker_path;
+            if m.photo_path.is_none() {
+                m.photo_path = optimistic.photo_path;
+            }
+            if m.doc_path.is_none() {
+                m.doc_path = optimistic.doc_path;
+            }
+            if m.sticker_path.is_none() {
+                m.sticker_path = optimistic.sticker_path;
+            }
             m.uploading = None;
         } else {
             rows.push(row);
@@ -2933,8 +2842,6 @@ impl State {
         self.invalidate_layout();
     }
 
-    /// Path of the photo attached to row, if any and already downloaded.
-    ///
     // -------------------------------------------------------------------
     // Search (global + in-chat)
     // -------------------------------------------------------------------
@@ -3361,20 +3268,7 @@ mod tests {
         state.typing = true;
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 3,
-            text: "hey".into(),
-            code: vec![],
-            date: 300,
-            out: false,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(3, "hey", 300, false),
         });
         assert_eq!(state.messages.len(), 3);
         assert!(!state.typing);
@@ -3387,20 +3281,7 @@ mod tests {
         let _ = drain(&mut req_rx); // drop nothing sent during setup
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 13,
-            text: "hi".into(),
-            code: vec![],
-            date: 0,
-            out: false,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(13, "hi", 0, false),
         });
         // The user is looking at this chat: the incoming message must be
         // re-marked read server-side (not just rendered).
@@ -3425,20 +3306,7 @@ mod tests {
         let _ = drain(&mut req_rx);
         state.on_message(UiMessage::NewMessage {
             chat_id: 7,
-            id: 9,
-            text: "ping".into(),
-            code: vec![],
-            date: 0,
-            out: false,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(9, "ping", 0, false),
         });
         let reqs = drain(&mut req_rx);
         assert!(
@@ -3502,20 +3370,7 @@ mod tests {
         }];
         state.on_message(UiMessage::NewMessage {
             chat_id: 7,
-            id: 9,
-            text: "ping".into(),
-            code: vec![],
-            date: 400,
-            out: false,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(9, "ping", 400, false),
         });
         // The open chat's rows must be untouched.
         assert_eq!(state.messages.len(), 2);
@@ -3538,20 +3393,7 @@ mod tests {
 
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 777,
-            text: "hello".into(),
-            code: vec![],
-            date: 0,
-            out: true,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(777, "hello", 0, true),
         });
         // The update merged with the optimistic row: no duplicate.
         assert_eq!(state.messages.len(), 3);
@@ -3639,20 +3481,7 @@ mod tests {
         }];
         state.on_message(UiMessage::NewMessage {
             chat_id: 7,
-            id: 9,
-            text: "ping".into(),
-            code: vec![],
-            date: 400,
-            out: false,
-            photo: None,
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow::text(9, "ping", 400, false),
         });
         assert_eq!(state.dialogs[0].subtitle, "ping");
         assert_eq!(state.dialogs[0].unread, 1);
@@ -3837,20 +3666,10 @@ mod tests {
         // The server echo replaces the optimistic row.
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 777,
-            text: String::new(),
-            code: vec![],
-            date: 500,
-            out: true,
-            photo: Some((640, 480)),
-            doc: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
-            sticker: None,
+            row: MsgRow {
+                photo: Some((640, 480)),
+                ..MsgRow::text(777, "", 500, true)
+            },
         });
         assert_eq!(state.messages.len(), 3, "echo merges, no duplicate");
         let merged = state.messages.last().unwrap();
@@ -4387,12 +4206,13 @@ mod tests {
         assert!(
             drain(&mut req_rx).iter().any(|r| matches!(
                 r,
-                Request::AdminPromote {
+                Request::AdminMember {
                     id: 42,
-                    user_id: 2002
+                    user_id: 2002,
+                    action: AdminAction::Promote
                 }
             )),
-            "expected AdminPromote"
+            "expected AdminMember Promote"
         );
 
         state.admin_open_menu(2003);
@@ -4400,12 +4220,13 @@ mod tests {
         assert!(
             drain(&mut req_rx).iter().any(|r| matches!(
                 r,
-                Request::AdminDemote {
+                Request::AdminMember {
                     id: 42,
-                    user_id: 2003
+                    user_id: 2003,
+                    action: AdminAction::Demote
                 }
             )),
-            "expected AdminDemote"
+            "expected AdminMember Demote"
         );
     }
 
@@ -4422,7 +4243,13 @@ mod tests {
         // Ban arms the confirmation; nothing is sent yet.
         state.admin_open_menu(2002);
         state.admin_action(2002, AdminAction::Ban);
-        assert_eq!(state.admin_confirm, Some((AdminConfirm::Ban, 2002)));
+        assert_eq!(
+            state.member_popup,
+            Some(MemberPopup::AdminConfirm {
+                action: AdminAction::Ban,
+                user_id: 2002
+            })
+        );
         assert!(drain(&mut req_rx).is_empty());
 
         // Escape cancels without sending.
@@ -4433,18 +4260,24 @@ mod tests {
         // Yes on a remove sends Remove.
         state.admin_open_menu(2002);
         state.admin_action(2002, AdminAction::Remove);
-        assert_eq!(state.admin_confirm, Some((AdminConfirm::Remove, 2002)));
+        assert_eq!(
+            state.member_popup,
+            Some(MemberPopup::AdminConfirm {
+                action: AdminAction::Remove,
+                user_id: 2002
+            })
+        );
         state.admin_confirmed();
         assert!(
             drain(&mut req_rx).iter().any(|r| matches!(
                 r,
-                Request::AdminBan {
+                Request::AdminMember {
                     id: 42,
                     user_id: 2002,
-                    kick_only: true
+                    action: AdminAction::Remove
                 }
             )),
-            "expected AdminBan kick_only=true"
+            "expected AdminMember Remove"
         );
         assert_eq!(state.member_popup, None);
 
@@ -4455,13 +4288,13 @@ mod tests {
         assert!(
             drain(&mut req_rx).iter().any(|r| matches!(
                 r,
-                Request::AdminBan {
+                Request::AdminMember {
                     id: 42,
                     user_id: 2002,
-                    kick_only: false
+                    action: AdminAction::Ban
                 }
             )),
-            "expected AdminBan kick_only=false"
+            "expected AdminMember Ban"
         );
     }
 
@@ -4970,20 +4803,10 @@ mod tests {
         // The echo merges into the optimistic row and keeps the sticker.
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 777,
-            text: String::new(),
-            code: vec![],
-            date: 500,
-            out: true,
-            photo: None,
-            doc: None,
-            sticker: Some(StickerMeta { alt: "⭐".into() }),
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
+            row: MsgRow {
+                sticker: Some(StickerMeta { alt: "⭐".into() }),
+                ..MsgRow::text(777, "", 500, true)
+            },
         });
         assert!(
             !state.messages.iter().any(|m| m.id == 0),
@@ -5000,24 +4823,23 @@ mod tests {
         assert!(
             matches!(
                 reqs.last(),
-                Some(Request::DownloadSticker {
+                Some(Request::DownloadMedia(DownloadTarget::Sticker {
                     chat_id: 42,
                     msg_id: 777
-                })
+                }))
             ),
             "expected DownloadSticker for the merged row, got {reqs:?}"
         );
         assert!(
             !reqs
                 .iter()
-                .any(|r| matches!(r, Request::DownloadSticker { msg_id: 666, .. })),
+                .any(|r| matches!(r, Request::DownloadMedia(DownloadTarget::Sticker { msg_id: 666, .. }))),
             "a new message must not reissue historical downloads: {reqs:?}"
         );
 
         // The image path lands on the right row.
-        state.on_message(UiMessage::StickerPathReady {
-            chat_id: 42,
-            msg_id: 777,
+        state.on_message(UiMessage::Downloaded {
+            target: DownloadTarget::Sticker { chat_id: 42, msg_id: 777 },
             path: Some("/tmp/sticker.webp".into()),
         });
         let with_path = state.messages.iter().find(|m| m.id == 777).unwrap();
@@ -5029,20 +4851,10 @@ mod tests {
         let (mut state, _) = demo_state();
         state.on_message(UiMessage::NewMessage {
             chat_id: 42,
-            id: 900,
-            text: String::new(),
-            code: vec![],
-            date: 600,
-            out: false,
-            photo: None,
-            doc: None,
-            sticker: Some(StickerMeta { alt: "🎉".into() }),
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
+            row: MsgRow {
+                sticker: Some(StickerMeta { alt: "🎉".into() }),
+                ..MsgRow::text(900, "", 600, false)
+            },
         });
         let row = state
             .messages
@@ -5526,20 +5338,11 @@ mod tests {
         // anchors it to the thread (reply header = topic root).
         state.on_message(UiMessage::NewMessage {
             chat_id: 1002,
-            id: 70,
-            text: "hello thread".into(),
-            code: vec![],
-            date: 130,
-            out: true,
-            photo: None,
-            doc: None,
-            sticker: None,
-            reply_to: Some(20),
-            reply_to_top: Some(20),
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
+            row: MsgRow {
+                reply_to: Some(20),
+                reply_to_top: Some(20),
+                ..MsgRow::text(70, "hello thread", 130, true)
+            },
         });
         assert!(state.messages.iter().all(|m| m.id != 0), "row deduped");
         assert!(state.topic_all_messages.iter().all(|m| m.id != 0));
@@ -5593,20 +5396,7 @@ mod tests {
         state.topic_select(Some(20));
         state.on_message(UiMessage::NewMessage {
             chat_id: 1002,
-            id: 80,
-            text: "general arrival".into(),
-            code: vec![],
-            date: 140,
-            out: false,
-            photo: None,
-            doc: None,
-            sticker: None,
-            reply_to: None,
-            reply_to_top: None,
-            forwarded_from: None,
-            sender_name: None,
-            sender_id: None,
-            reactions: vec![],
+            row: MsgRow::text(80, "general arrival", 140, false),
         });
         // Recorded in the full history, kept out of the filtered view.
         assert!(state.topic_all_messages.iter().any(|m| m.id == 80));
