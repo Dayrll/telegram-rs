@@ -214,9 +214,17 @@ pub enum AdminConfirm {
     Ban,
     /// Remove the member from the group (may rejoin).
     Remove,
+/// Composer "send later" popover: closed, preset list, or custom date editor.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ScheduleUi {
+    #[default]
+    Closed,
+    Presets,
+    Custom { input: String },
 }
 
 /// One admin action offered by a member row's context menu.
+/// Exclusively-open action UI on the info panel's member rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminAction {
     /// Grant every admin right.
@@ -227,6 +235,13 @@ pub enum AdminAction {
     Ban,
     /// Remove the member (kick only).
     Remove,
+pub enum MemberPopup {
+    /// Inline kick confirmation armed for this member.
+    Kick(i64),
+    /// Admin context menu open on this member row.
+    AdminMenu(i64),
+    /// Destructive admin action awaiting Yes/No for this member.
+    AdminConfirm { action: AdminAction, user_id: i64 },
 }
 
 /// Menu items for a member row, as data (pure; unit-tested): the owner and
@@ -455,12 +470,8 @@ pub struct State {
     /// Unix timestamp at which the next message should be sent, or `None` to
     /// send immediately. Set via the composer's schedule popover.
     pub schedule_at: Option<i64>,
-    /// Whether the composer's schedule popover is open.
-    pub schedule_popup: bool,
-    /// Whether the schedule popover is showing the custom date/time editor.
-    pub schedule_custom_edit: bool,
-    /// Current text of the custom date/time editor, `YYYY-MM-DD HH:MM` (UTC).
-    pub schedule_custom_input: String,
+    /// Composer's schedule popover state.
+    pub schedule_ui: ScheduleUi,
 
     // -----------------------------------------------------------------
     // Forum topics (chips bar of forum supergroups; namespaced `topic_`)
@@ -655,16 +666,12 @@ impl State {
             info_open: false,
             chat_info: None,
             participants: Vec::new(),
-            kick_confirm: None,
-            admin_menu: None,
-            admin_confirm: None,
+            member_popup: None,
             admin_self_id: None,
             muted: false,
             blocked: false,
             schedule_at: None,
-            schedule_popup: false,
-            schedule_custom_edit: false,
-            schedule_custom_input: String::new(),
+            schedule_ui: ScheduleUi::Closed,
             topic_topics: Vec::new(),
             topic_is_forum: false,
             topic_selected: None,
@@ -1300,9 +1307,9 @@ impl State {
                 // The payload carries no chat id; members are only requested
                 // while the panel is open on the current chat.
                 if self.info_open {
-                    if let Some(k) = self.kick_confirm {
+                    if let Some(MemberPopup::Kick(k)) = self.member_popup {
                         if !rows.iter().any(|p| p.id == k) {
-                            self.kick_confirm = None;
+                            self.member_popup = None;
                         }
                     }
                     self.participants = rows;
@@ -1310,19 +1317,19 @@ impl State {
             }
             UiMessage::ParticipantKicked { user_id } => {
                 self.participants.retain(|p| p.id != user_id);
-                if self.kick_confirm == Some(user_id) {
-                    self.kick_confirm = None;
+                if self.member_popup == Some(MemberPopup::Kick(user_id)) {
+                    self.member_popup = None;
                 }
             }
             UiMessage::MemberUpdated { chat_id, user_id } => {
                 // An admin action landed server-side: refresh the member
                 // list of the open chat.
                 if self.open_chat == Some(chat_id) && self.info_open {
-                    if self.admin_confirm.is_some_and(|(_, u)| u == user_id) {
-                        self.admin_confirm = None;
-                    }
-                    if self.admin_menu == Some(user_id) {
-                        self.admin_menu = None;
+                    if matches!(
+                        self.member_popup,
+                        Some(MemberPopup::AdminConfirm { user_id: u, .. } | MemberPopup::AdminMenu(u)) if u == user_id
+                    ) {
+                        self.member_popup = None;
                     }
                     let _ = self.req_tx.send(Request::GetParticipants { id: chat_id });
                 }
@@ -1592,9 +1599,8 @@ impl State {
     /// Also closes the info panel's member admin menu (same dismissal
     /// contract: click-outside).
     pub fn dismiss_menu(&mut self) {
-        self.admin_menu = None;
-        if self.context_menu.is_none() {
-            return;
+        if matches!(self.member_popup, Some(MemberPopup::AdminMenu(_))) {
+            self.member_popup = None;
         }
         self.context_menu = None;
     }
@@ -1624,14 +1630,8 @@ impl State {
             self.close_sticker_picker();
             return;
         }
-        if self.kick_confirm.take().is_some() {
-            return; // only cancel the confirmation
-        }
-        if self.admin_confirm.take().is_some() {
-            return; // only cancel the admin confirmation
-        }
-        if self.admin_menu.take().is_some() {
-            return; // only close the admin menu
+        if self.member_popup.take().is_some() {
+            return; // only close the member confirmation/menu
         }
         if self.info_open {
             self.close_info();
@@ -1881,7 +1881,7 @@ impl State {
             if already {
                 m.reactions.retain(|c| c.emoji != emoji);
             } else {
-                merge_reactions(&mut m.reactions, &[chip.clone()]);
+                merge_reactions(&mut m.reactions, std::slice::from_ref(&chip));
             }
         }
         if let Some(m) = self.topic_all_messages.iter_mut().find(|m| m.id == msg_id) {
@@ -1889,7 +1889,7 @@ impl State {
             if already {
                 m.reactions.retain(|c| c.emoji != emoji);
             } else {
-                merge_reactions(&mut m.reactions, &[chip.clone()]);
+                merge_reactions(&mut m.reactions, std::slice::from_ref(&chip));
             }
         }
 
@@ -2009,9 +2009,6 @@ impl State {
         self.create_menu_open = false;
     }
 
-    /// Dismisses the chat-row mini menu (click elsewhere) — done inline via
-    /// `self.row_menu = None`.
-
     /// Asks for confirmation before leaving/deleting a chat (closes the row
     /// menu that raised it).
     pub fn ask_confirm(&mut self, kind: ConfirmKind, chat_id: i64) {
@@ -2047,9 +2044,7 @@ impl State {
         self.info_open = true;
         self.chat_info = None;
         self.participants.clear();
-        self.kick_confirm = None;
-        self.admin_menu = None;
-        self.admin_confirm = None;
+        self.member_popup = None;
         if let Some(id) = self.open_chat {
             let _ = self.req_tx.send(Request::GetChatInfo { id });
             let _ = self.req_tx.send(Request::GetParticipants { id });
@@ -2059,9 +2054,7 @@ impl State {
     /// Closes the info panel (✕ button, header click or Escape).
     pub fn close_info(&mut self) {
         self.info_open = false;
-        self.kick_confirm = None;
-        self.admin_menu = None;
-        self.admin_confirm = None;
+        self.member_popup = None;
     }
 
     /// The Mute button: flips the local flag and pushes it server-side.
@@ -2087,47 +2080,56 @@ impl State {
 
     /// Opens/closes the composer's schedule popover.
     pub fn toggle_schedule_popup(&mut self) {
-        self.schedule_popup = !self.schedule_popup;
-        self.schedule_custom_edit = false;
+        self.schedule_ui = if self.schedule_ui == ScheduleUi::Closed {
+            ScheduleUi::Presets
+        } else {
+            ScheduleUi::Closed
+        };
     }
 
     /// Sets (or, with `None`, clears) the pending send schedule.
     pub fn set_schedule(&mut self, ts: Option<i64>) {
         self.schedule_at = ts;
-        self.schedule_popup = false;
-        self.schedule_custom_edit = false;
+        self.schedule_ui = ScheduleUi::Closed;
     }
 
-    /// Toggles the custom date/time editor in the schedule popover, seeding
-    /// the text field with the current UTC time (rounded to the next minute).
+    /// Toggles the custom date/time editor, seeding its text field with the
+    /// current UTC time (rounded up to the next minute) on first open.
     pub fn toggle_schedule_custom(&mut self) {
-        if !self.schedule_custom_edit && self.schedule_custom_input.is_empty() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let rounded = (now / 60 + 1) * 60;
-            if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(rounded, 0) {
-                self.schedule_custom_input = dt.format("%Y-%m-%d %H:%M").to_string();
+        self.schedule_ui = match &self.schedule_ui {
+            ScheduleUi::Custom { .. } => ScheduleUi::Presets,
+            _ => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let rounded = (now / 60 + 1) * 60;
+                let input = chrono::DateTime::<chrono::Utc>::from_timestamp(rounded, 0)
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                ScheduleUi::Custom { input }
             }
-        }
-        self.schedule_custom_edit = !self.schedule_custom_edit;
+        };
     }
 
-    /// Parses the custom date/time editor text (`YYYY-MM-DD HH:MM`, UTC) and
-    /// applies it as the pending schedule. Invalid input is treated as a no-op
-    /// (the editor stays open so the user can correct it).
+    /// Parses the custom date/time text (`YYYY-MM-DD HH:MM`, UTC) and applies
+    /// it as the pending schedule. Invalid input is a no-op (editor stays open).
     pub fn schedule_custom_submit(&mut self) {
-        let Ok(ts) = chrono::NaiveDateTime::parse_from_str(
-            self.schedule_custom_input.trim(),
-            "%Y-%m-%d %H:%M",
-        ) else {
+        let ScheduleUi::Custom { input } = &self.schedule_ui else {
             return;
         };
-        let ts = ts.and_utc().timestamp();
-        self.schedule_at = Some(ts);
-        self.schedule_popup = false;
-        self.schedule_custom_edit = false;
+        let Ok(ts) = chrono::NaiveDateTime::parse_from_str(input.trim(), "%Y-%m-%d %H:%M") else {
+            return;
+        };
+        self.schedule_at = Some(ts.and_utc().timestamp());
+        self.schedule_ui = ScheduleUi::Closed;
+    }
+
+    /// Updates the custom schedule editor text.
+    pub fn schedule_custom_input(&mut self, text: String) {
+        if let ScheduleUi::Custom { input } = &mut self.schedule_ui {
+            *input = text;
+        }
     }
 
     /// Preset scheduling options for the composer popover: (label, unix ts).
@@ -2146,14 +2148,14 @@ impl State {
     /// "Remove" was clicked on a member row: arm the inline confirmation.
     pub fn kick(&mut self, user_id: i64) {
         if self.participants.iter().any(|p| p.id == user_id) {
-            self.kick_confirm = Some(user_id);
+            self.member_popup = Some(MemberPopup::Kick(user_id));
         }
     }
 
     /// Confirms a pending kick: sends the request; the authoritative
     /// `ParticipantKicked` echo removes the row.
     pub fn kick_confirmed(&mut self) {
-        let Some(user_id) = self.kick_confirm.take() else {
+        let Some(MemberPopup::Kick(user_id)) = self.member_popup.take() else {
             return;
         };
         let Some(id) = self.open_chat else {
@@ -2175,9 +2177,7 @@ impl State {
         if admin_menu_items(p.role, is_self).is_empty() {
             return;
         }
-        self.admin_menu = Some(user_id);
-        self.admin_confirm = None;
-        self.kick_confirm = None;
+        self.member_popup = Some(MemberPopup::AdminMenu(user_id));
     }
 
     /// Applies a menu action: promote/demote fire immediately; the
@@ -2185,7 +2185,7 @@ impl State {
     pub fn admin_action(&mut self, user_id: i64, action: AdminAction) {
         match action {
             AdminAction::Promote | AdminAction::Demote => {
-                self.admin_menu = None;
+                self.member_popup = None;
                 let Some(id) = self.open_chat else {
                     return;
                 };
@@ -2532,7 +2532,7 @@ impl State {
         self.composer.clear();
         self.drafts.clear();
         self.schedule_at = None;
-        self.schedule_popup = false;
+        self.schedule_ui = ScheduleUi::Closed;
         self.privacy.clear();
         self.viewer = None;
         self.reply_target = None;
@@ -2540,9 +2540,7 @@ impl State {
         self.info_open = false;
         self.chat_info = None;
         self.participants.clear();
-        self.kick_confirm = None;
-        self.admin_menu = None;
-        self.admin_confirm = None;
+        self.member_popup = None;
         self.muted = false;
         self.topic_reset();
         self.pinned_id = None;
@@ -2698,7 +2696,7 @@ impl State {
                         });
                     // The pending schedule (if any) is consumed by this send.
                     self.schedule_at = None;
-                    self.schedule_popup = false;
+                    self.schedule_ui = ScheduleUi::Closed;
                 }
             }
             self.typing = false;
@@ -2895,9 +2893,7 @@ impl State {
         self.info_open = false;
         self.chat_info = None;
         self.participants.clear();
-        self.kick_confirm = None;
-        self.admin_menu = None;
-        self.admin_confirm = None;
+        self.member_popup = None;
         self.muted = false;
         self.topic_reset();
         self.emoji_panel_open = false;
@@ -2926,9 +2922,7 @@ impl State {
         self.info_open = false;
         self.chat_info = None;
         self.participants.clear();
-        self.kick_confirm = None;
-        self.admin_menu = None;
-        self.admin_confirm = None;
+        self.member_popup = None;
         self.muted = false;
         self.topic_reset();
         self.emoji_panel_open = false;
@@ -4295,7 +4289,7 @@ mod tests {
 
         // Click "remove" → arms the confirmation, no request yet.
         state.kick(2002);
-        assert_eq!(state.kick_confirm, Some(2002));
+        assert_eq!(state.member_popup, Some(MemberPopup::Kick(2002)));
         drain(&mut req_rx);
 
         // Confirm → request sent; row stays until the echo.
@@ -4316,11 +4310,11 @@ mod tests {
         // Echo removes the row and clears the confirmation.
         state.on_message(UiMessage::ParticipantKicked { user_id: 2002 });
         assert_eq!(state.participants.len(), 1);
-        assert_eq!(state.kick_confirm, None);
+        assert_eq!(state.member_popup, None);
 
         // Kicking an unknown member must not arm anything.
         state.kick(9999);
-        assert_eq!(state.kick_confirm, None);
+        assert_eq!(state.member_popup, None);
     }
 
     fn part(id: i64, role: crate::bridge::ParticipantRole) -> crate::bridge::ParticipantRow {
@@ -4362,20 +4356,20 @@ mod tests {
         ]));
 
         state.admin_open_menu(2001);
-        assert_eq!(state.admin_menu, None, "the owner gets no menu");
+        assert_eq!(state.member_popup, None, "the owner gets no menu");
 
         state.admin_open_menu(2003);
-        assert_eq!(state.admin_menu, Some(2003));
-        state.admin_menu = None;
+        assert_eq!(state.member_popup, Some(MemberPopup::AdminMenu(2003)));
+        state.member_popup = None;
 
         // Yourself: no menu even as a plain member.
         state.admin_self_id = Some(2002);
         state.admin_open_menu(2002);
-        assert_eq!(state.admin_menu, None, "you get no menu on yourself");
+        assert_eq!(state.member_popup, None, "you get no menu on yourself");
 
         state.admin_self_id = None;
         state.admin_open_menu(2002);
-        assert_eq!(state.admin_menu, Some(2002));
+        assert_eq!(state.member_popup, Some(MemberPopup::AdminMenu(2002)));
     }
 
     #[test]
@@ -4389,7 +4383,7 @@ mod tests {
 
         state.admin_open_menu(2002);
         state.admin_action(2002, AdminAction::Promote);
-        assert!(state.admin_menu.is_none(), "menu closes");
+        assert!(state.member_popup.is_none(), "menu closes");
         assert!(
             drain(&mut req_rx).iter().any(|r| matches!(
                 r,
@@ -4433,10 +4427,10 @@ mod tests {
 
         // Escape cancels without sending.
         state.escape();
-        assert_eq!(state.admin_confirm, None);
+        assert_eq!(state.member_popup, None);
         assert!(drain(&mut req_rx).is_empty());
 
-        // Yes on a remove sends kick_only=true.
+        // Yes on a remove sends Remove.
         state.admin_open_menu(2002);
         state.admin_action(2002, AdminAction::Remove);
         assert_eq!(state.admin_confirm, Some((AdminConfirm::Remove, 2002)));
@@ -4452,9 +4446,9 @@ mod tests {
             )),
             "expected AdminBan kick_only=true"
         );
-        assert_eq!(state.admin_confirm, None);
+        assert_eq!(state.member_popup, None);
 
-        // Yes on a ban sends kick_only=false.
+        // Yes on a ban sends Ban.
         state.admin_open_menu(2002);
         state.admin_action(2002, AdminAction::Ban);
         state.admin_confirmed();
@@ -4507,7 +4501,7 @@ mod tests {
         state.admin_open_menu(2002);
 
         state.escape();
-        assert_eq!(state.admin_menu, None);
+        assert_eq!(state.member_popup, None);
         assert!(state.info_open, "only the menu closes first");
 
         state.escape();
@@ -4605,25 +4599,27 @@ mod tests {
     fn custom_schedule_parses_and_applies_utc_timestamp() {
         let (mut state, _) = demo_state();
         state.toggle_schedule_custom(); // opens the editor, seeds a timestamp
-        assert!(state.schedule_custom_edit);
-        assert!(!state.schedule_custom_input.is_empty());
+        let ScheduleUi::Custom { input } = &state.schedule_ui else {
+            panic!("expected Custom schedule editor");
+        };
+        assert!(!input.is_empty());
 
         // A valid entry applies and closes the popover / editor.
-        state.schedule_custom_input = "2026-09-01 12:00".into();
+        state.schedule_custom_input("2026-09-01 12:00".into());
         state.schedule_custom_submit();
         assert_eq!(state.schedule_at, Some(1788264000));
-        assert!(!state.schedule_popup);
-        assert!(!state.schedule_custom_edit);
+        assert_eq!(state.schedule_ui, ScheduleUi::Closed);
     }
 
     #[test]
     fn invalid_custom_schedule_is_a_noop() {
         let (mut state, _) = demo_state();
-        state.schedule_custom_edit = true;
-        state.schedule_custom_input = "not-a-date".into();
+        state.schedule_ui = ScheduleUi::Custom {
+            input: "not-a-date".into(),
+        };
         state.schedule_custom_submit();
         assert_eq!(state.schedule_at, None);
-        assert!(state.schedule_custom_edit); // editor stays open for correction
+        assert!(matches!(state.schedule_ui, ScheduleUi::Custom { .. })); // stays open
     }
 
     #[test]
@@ -4725,7 +4721,7 @@ mod tests {
         assert!(!state.info_open, "panel closed on chat switch");
         assert!(state.chat_info.is_none(), "stale detail dropped");
         assert!(state.participants.is_empty(), "stale members dropped");
-        assert_eq!(state.kick_confirm, None);
+        assert_eq!(state.member_popup, None);
         assert!(!state.muted, "mute flag is per-chat");
         assert_eq!(state.pinned_id, None);
     }
@@ -4746,7 +4742,7 @@ mod tests {
 
         // First Escape cancels only the inline confirmation.
         state.escape();
-        assert_eq!(state.kick_confirm, None);
+        assert_eq!(state.member_popup, None);
         assert!(state.info_open, "panel must stay open");
 
         // Second Escape closes the panel itself.
@@ -4764,7 +4760,7 @@ mod tests {
         assert!(!state.info_open);
         assert!(state.chat_info.is_none());
         assert!(state.participants.is_empty());
-        assert!(state.kick_confirm.is_none());
+        assert!(state.member_popup.is_none());
     }
 
     #[test]

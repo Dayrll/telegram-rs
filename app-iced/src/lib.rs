@@ -9,6 +9,7 @@
 
 pub mod audio;
 pub mod bridge;
+mod demo;
 pub mod emoji;
 pub mod icons;
 pub mod network;
@@ -747,7 +748,7 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
         Message::ToggleSchedulePopup => state.toggle_schedule_popup(),
         Message::Schedule(ts) => state.set_schedule(ts),
         Message::ToggleScheduleCustom => state.toggle_schedule_custom(),
-        Message::ScheduleCustomInput(s) => state.schedule_custom_input = s,
+        Message::ScheduleCustomInput(s) => state.schedule_custom_input(s),
         Message::ScheduleCustomSubmit => state.schedule_custom_submit(),
         Message::SetPrivacy { key, preset } => state.select_privacy(key, preset),
         Message::CopyUsername => {
@@ -2675,9 +2676,13 @@ fn member_row(state: &State, p: &bridge::ParticipantRow) -> Element<'static> {
     let name = p.name.clone();
     let is_self = state.admin_self_id == Some(p.id);
     let untouchable = is_self || p.role == bridge::ParticipantRole::Creator;
-    let kick_confirming = state.kick_confirm == Some(p.id);
-    let admin_confirm = state.admin_confirm.is_some_and(|(_, u)| u == p.id);
-    let menu_open = state.admin_menu == Some(p.id);
+    let popup = state.member_popup;
+    let kick_confirming = popup == Some(state::MemberPopup::Kick(p.id));
+    let admin_confirm = matches!(
+        popup,
+        Some(state::MemberPopup::AdminConfirm { user_id, .. }) if user_id == p.id
+    );
+    let menu_open = popup == Some(state::MemberPopup::AdminMenu(p.id));
 
     let trailing: Element<'static> = if kick_confirming {
         row![
@@ -2750,7 +2755,8 @@ fn member_row(state: &State, p: &bridge::ParticipantRow) -> Element<'static> {
     .style(|_theme, status| row_style(_theme, status, false));
     // An open admin menu makes the row left-click a click-outside dismissal;
     // right-click (re)opens the menu, mirroring the chat-list rows.
-    let row_button = if state.admin_menu.is_some() {
+    let menu_open_state = matches!(state.member_popup, Some(state::MemberPopup::AdminMenu(_)));
+    let row_button = if menu_open_state {
         row_button.on_press(Message::CloseOverlays)
     } else {
         row_button
@@ -3482,7 +3488,7 @@ fn composer_bar(state: &State) -> Element<'_> {
     }
     // "Send at" popover with quick presets, plus a chip showing an active
     // schedule (both sit above the input bar).
-    if state.schedule_popup {
+    if let state::ScheduleUi::Presets | state::ScheduleUi::Custom { .. } = &state.schedule_ui {
         let mut opts = column![].spacing(4).width(Length::Fill);
         for (label, ts) in state.schedule_presets() {
             opts = opts.push(
@@ -3495,7 +3501,7 @@ fn composer_bar(state: &State) -> Element<'_> {
         // Toggle for the custom date/time editor.
         opts = opts.push(
             button(
-                text(if state.schedule_custom_edit {
+                text(if matches!(state.schedule_ui, state::ScheduleUi::Custom { .. }) {
                     "Cancel custom…"
                 } else {
                     "Custom date & time…"
@@ -3509,9 +3515,9 @@ fn composer_bar(state: &State) -> Element<'_> {
             .padding([6, 10]),
         );
         // Inline custom date/time editor (YYYY-MM-DD HH:MM, interpreted UTC).
-        if state.schedule_custom_edit {
+        if let state::ScheduleUi::Custom { input } = &state.schedule_ui {
             let custom_row: Element<'_> = row![
-                text_input("YYYY-MM-DD HH:MM", &state.schedule_custom_input)
+                text_input("YYYY-MM-DD HH:MM", input)
                     .on_input(Message::ScheduleCustomInput)
                     .on_submit(Message::ScheduleCustomSubmit)
                     .size(theme::font::TIMESTAMP)
@@ -3961,7 +3967,6 @@ fn message_row<'a>(
         )
         .width(Length::Fixed(bubble_w.max(60.0)))
         .clip(true)
-        .into()
     };
 
     let wrapped = mouse_area(if m.out {
