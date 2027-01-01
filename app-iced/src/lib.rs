@@ -726,8 +726,8 @@ fn update(state: &mut State, msg: Message) -> Task<Message> {
         Message::OpenCreateMenu => state.toggle_create_menu(),
         Message::CreateGroup => state.open_create(state::CreateKind::Group),
         Message::CreateChannel => state.open_create(state::CreateKind::Channel),
-        Message::CreateTitleChanged(t) => state.create_title = t,
-        Message::CreateAboutChanged(a) => state.create_about = a,
+        Message::CreateTitleChanged(t) => state.create_set_title(t),
+        Message::CreateAboutChanged(a) => state.create_set_about(a),
         Message::ToggleMember(idx) => state.toggle_member(idx),
         Message::SubmitCreate => state.submit_create(),
         Message::CancelCreate => state.cancel_create(),
@@ -2116,12 +2116,10 @@ fn list_pane(state: &State) -> Element<'_> {
 
     // Floating overlays anchored under the header (iced has no absolute
     // positioning; a stack layer with top padding is the closest match).
-    if state.create_menu_open {
-        iced::widget::stack![pane, create_menu_layer()].into()
-    } else if state.row_menu.is_some() {
-        iced::widget::stack![pane, row_menu_layer(state)].into()
-    } else {
-        pane
+    match state.list_ui {
+        state::ListUi::CreateMenu => iced::widget::stack![pane, create_menu_layer()].into(),
+        state::ListUi::RowMenu(_) => iced::widget::stack![pane, row_menu_layer(state)].into(),
+        _ => pane,
     }
 }
 
@@ -2154,7 +2152,7 @@ fn create_menu_layer() -> Element<'static> {
 /// The chat-row mini menu (Leave / Delete), floated under the header on the
 /// right side of the list pane.
 fn row_menu_layer(state: &State) -> Element<'static> {
-    let Some(id) = state.row_menu else {
+    let state::ListUi::RowMenu(id) = state.list_ui else {
         return horizontal_spacer();
     };
     let menu = container(
@@ -3017,7 +3015,7 @@ fn forward_layer<'a>(state: &'a State) -> Element<'a> {
 /// Centered modal creating a group or channel: title (+ description for
 /// channels), checkable member list for groups, Create/Cancel buttons.
 fn create_layer<'a>(state: &'a State) -> Element<'a> {
-    let Some(kind) = state.create_dialog else {
+    let Some((kind, title_text, about_text, members)) = state.create_dialog() else {
         return horizontal_spacer();
     };
     let title = match kind {
@@ -3025,7 +3023,7 @@ fn create_layer<'a>(state: &'a State) -> Element<'a> {
         state::CreateKind::Channel => "New Channel",
     };
 
-    let title_field = text_input("Title", &state.create_title)
+    let title_field = text_input("Title", title_text)
         .on_input(Message::CreateTitleChanged)
         .on_submit(Message::SubmitCreate)
         .padding(12)
@@ -3052,7 +3050,7 @@ fn create_layer<'a>(state: &'a State) -> Element<'a> {
     .spacing(12);
 
     if kind == state::CreateKind::Channel {
-        let about_field = text_input("Description", &state.create_about)
+        let about_field = text_input("Description", about_text)
             .on_input(Message::CreateAboutChanged)
             .on_submit(Message::SubmitCreate)
             .padding(12)
@@ -3065,21 +3063,21 @@ fn create_layer<'a>(state: &'a State) -> Element<'a> {
         );
     } else {
         // Groups: pick the initial members from the known contacts.
-        let mut members = column![text("Members")
+        let mut member_list = column![text("Members")
             .size(theme::font::TIMESTAMP)
             .color(rgb(theme::TEXT_SECONDARY()))]
         .spacing(2);
-        for (i, (_, name, on)) in state.member_pick.iter().enumerate() {
-            let check: Element<'_> = if *on {
+        for (i, m) in members.iter().enumerate() {
+            let check: Element<'_> = if m.checked {
                 icon(Icon::Tick { read: true }, theme::ACCENT(), 16.0)
             } else {
                 horizontal_spacer()
             };
-            members = members.push(
+            member_list = member_list.push(
                 button(
                     row![
-                        avatar_circle(None, name, 28.0),
-                        text(name)
+                        avatar_circle(None, &m.name, 28.0),
+                        text(&m.name)
                             .size(theme::font::MESSAGE)
                             .color(rgb(theme::TEXT_PRIMARY()))
                             .wrapping(iced::widget::text::Wrapping::None),
@@ -3096,7 +3094,7 @@ fn create_layer<'a>(state: &'a State) -> Element<'a> {
             );
         }
         card = card.push(
-            container(scrollable(members).height(Length::Fill))
+            container(scrollable(member_list).height(Length::Fill))
                 .height(180.0)
                 .width(Length::Fill),
         );
@@ -3130,7 +3128,7 @@ fn create_layer<'a>(state: &'a State) -> Element<'a> {
 
 /// Centered confirmation dialog before leaving/deleting a chat.
 fn confirm_layer<'a>(state: &'a State) -> Element<'a> {
-    let Some((kind, _)) = state.confirm_leave else {
+    let state::ListUi::ConfirmLeave { kind, .. } = state.list_ui else {
         return horizontal_spacer();
     };
     let (question, action) = match kind {

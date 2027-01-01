@@ -202,6 +202,34 @@ pub enum CreateKind {
     Channel,
 }
 
+/// A checkable contact in the group-creation member picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberPick {
+    pub id: i64,
+    pub name: String,
+    pub checked: bool,
+}
+
+/// Chat-list / creation UI overlay: at most one open at a time.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ListUi {
+    #[default]
+    Closed,
+    /// Header "+" picker (New Group / New Channel).
+    CreateMenu,
+    /// Creation modal with its draft inputs.
+    CreateDialog {
+        kind: CreateKind,
+        title: String,
+        about: String,
+        members: Vec<MemberPick>,
+    },
+    /// Right-click mini menu over a chat row.
+    RowMenu(i64),
+    /// Leave/Delete confirmation for a chat.
+    ConfirmLeave { kind: ConfirmKind, chat_id: i64 },
+}
+
 /// Destructive chat action awaiting user confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmKind {
@@ -331,21 +359,8 @@ pub struct State {
     // -----------------------------------------------------------------
     // Group/channel creation + chat management
     // -----------------------------------------------------------------
-    /// The header "+" picker menu (New Group / New Channel) is open.
-    pub create_menu_open: bool,
-    /// Open creation modal, if any.
-    pub create_dialog: Option<CreateKind>,
-    /// Title typed in the creation modal.
-    pub create_title: String,
-    /// Description typed for a channel.
-    pub create_about: String,
-    /// Checkable contacts shown when creating a group: `(id, name, checked)`,
-    /// seeded from the known dialogs.
-    pub member_pick: Vec<(i64, String, bool)>,
-    /// Right-click mini menu over a chat-list row (id of that chat).
-    pub row_menu: Option<i64>,
-    /// Destructive action pending confirmation: (kind, chat id).
-    pub confirm_leave: Option<(ConfirmKind, i64)>,
+    /// Chat-list / creation overlay.
+    pub list_ui: ListUi,
     /// Message the composer is replying to, if any.
     pub reply_target: Option<ReplyTarget>,
     /// A downloaded document the user asked to open (consumed by the shell
@@ -599,13 +614,7 @@ impl State {
             typing: false,
             row_overlay: None,
             editing: None,
-            create_menu_open: false,
-            create_dialog: None,
-            create_title: String::new(),
-            create_about: String::new(),
-            member_pick: Vec::new(),
-            row_menu: None,
-            confirm_leave: None,
+            list_ui: ListUi::Closed,
             reply_target: None,
             open_file: None,
             search_mode: None,
@@ -1058,18 +1067,18 @@ impl State {
             UiMessage::ChatCreated { id } => {
                 // The refreshed dialog list arrived first; jump into the new
                 // chat right away.
-                self.create_menu_open = false;
+                self.list_ui = ListUi::Closed;
                 self.open_chat(id);
             }
             UiMessage::ChatGone { id } => {
                 if self.open_chat == Some(id) {
                     self.close_chat();
                 }
-                if self.row_menu == Some(id) {
-                    self.row_menu = None;
-                }
-                if self.confirm_leave.map(|(_, cid)| cid) == Some(id) {
-                    self.confirm_leave = None;
+                if matches!(
+                    self.list_ui,
+                    ListUi::RowMenu(cid) | ListUi::ConfirmLeave { chat_id: cid, .. } if cid == id
+                ) {
+                    self.list_ui = ListUi::Closed;
                 }
             }
             UiMessage::MessageReactions {
@@ -1563,17 +1572,15 @@ impl State {
             self.close_info();
             return;
         }
-        if self.create_dialog.take().is_some() {
-            self.create_title.clear();
-            self.create_about.clear();
-            self.member_pick.clear();
-            self.invalidate_layout();
-            return;
-        }
-        if self.row_menu.take().is_some() {
-            return;
-        }
-        if self.confirm_leave.take().is_some() {
+        if matches!(
+            self.list_ui,
+            ListUi::CreateDialog { .. } | ListUi::RowMenu(_) | ListUi::ConfirmLeave { .. }
+        ) {
+            let dialog = matches!(self.list_ui, ListUi::CreateDialog { .. });
+            self.list_ui = ListUi::Closed;
+            if dialog {
+                self.invalidate_layout();
+            }
             return;
         }
         // Emoji picker closes before the context menu (topmost-composer-first).
@@ -1871,64 +1878,99 @@ impl State {
 
     /// Toggles the header "+" picker menu (New Group / New Channel).
     pub fn toggle_create_menu(&mut self) {
-        self.create_menu_open = !self.create_menu_open;
-        self.row_menu = None;
+        self.list_ui = if self.list_ui == ListUi::CreateMenu {
+            ListUi::Closed
+        } else {
+            ListUi::CreateMenu
+        };
     }
 
     /// Opens the creation modal pre-filled with the known dialogs as the
     /// checkable member list.
     pub fn open_create(&mut self, kind: CreateKind) {
-        self.create_menu_open = false;
-        self.create_dialog = Some(kind);
-        self.create_title.clear();
-        self.create_about.clear();
         // Contacts: every other known dialog (users and chats alike),
         // unchecked by default.
-        self.member_pick = self
+        let members = self
             .dialogs
             .iter()
-            .map(|d| (d.id, d.title.clone(), false))
+            .map(|d| MemberPick {
+                id: d.id,
+                name: d.title.clone(),
+                checked: false,
+            })
             .collect();
+        self.list_ui = ListUi::CreateDialog {
+            kind,
+            title: String::new(),
+            about: String::new(),
+            members,
+        };
     }
 
     /// Closes the creation modal and drops its draft input.
     pub fn cancel_create(&mut self) {
-        if self.create_dialog.take().is_none() {
-            return;
+        if self.create_dialog().is_some() {
+            self.list_ui = ListUi::Closed;
         }
-        self.create_title.clear();
-        self.create_about.clear();
-        self.member_pick.clear();
+    }
+
+    /// Borrows the open creation modal's fields, if one is open.
+    pub fn create_dialog(&self) -> Option<(CreateKind, &str, &str, &[MemberPick])> {
+        match &self.list_ui {
+            ListUi::CreateDialog {
+                kind,
+                title,
+                about,
+                members,
+            } => Some((*kind, title, about, members)),
+            _ => None,
+        }
+    }
+
+    /// Sets the creation modal's title (no-op when the modal is closed).
+    pub fn create_set_title(&mut self, text: String) {
+        if let ListUi::CreateDialog { title, .. } = &mut self.list_ui {
+            *title = text;
+        }
+    }
+
+    /// Sets the creation modal's description (no-op when the modal is closed).
+    pub fn create_set_about(&mut self, text: String) {
+        if let ListUi::CreateDialog { about, .. } = &mut self.list_ui {
+            *about = text;
+        }
     }
 
     /// Toggles a contact's checkbox in the member picker.
     pub fn toggle_member(&mut self, idx: usize) {
-        if let Some(entry) = self.member_pick.get_mut(idx) {
-            entry.2 = !entry.2;
+        if let ListUi::CreateDialog { members, .. } = &mut self.list_ui {
+            if let Some(entry) = members.get_mut(idx) {
+                entry.checked = !entry.checked;
+            }
         }
     }
 
     /// Submits the creation modal: sends the create request (groups carry the
     /// checked members) and closes the modal. Empty titles are ignored.
     pub fn submit_create(&mut self) {
-        let Some(kind) = self.create_dialog else {
+        let ListUi::CreateDialog {
+            kind,
+            title,
+            about,
+            members,
+        } = &self.list_ui
+        else {
             return;
         };
-        let title = self.create_title.trim().to_string();
+        let title = title.trim().to_string();
         if title.is_empty() {
             return;
         }
-        let about = self.create_about.trim().to_string();
-        let members: Vec<i64> = self
-            .member_pick
-            .iter()
-            .filter(|(_, _, on)| *on)
-            .map(|(id, _, _)| *id)
-            .collect();
+        let members = members.iter().filter(|m| m.checked).map(|m| m.id).collect();
         let _ = self.req_tx.send(Request::CreateChannel {
             title,
-            about,
-            megagroup: kind == CreateKind::Group,
+            about: about.trim().to_string(),
+            megagroup: *kind == CreateKind::Group,
             members,
         });
         self.cancel_create();
@@ -1936,34 +1978,34 @@ impl State {
 
     /// Right-click over a chat-list row: open its Leave/Delete mini menu.
     pub fn open_row_menu(&mut self, chat_id: i64) {
-        self.row_menu = Some(chat_id);
-        self.create_menu_open = false;
+        self.list_ui = ListUi::RowMenu(chat_id);
     }
 
     /// Asks for confirmation before leaving/deleting a chat (closes the row
     /// menu that raised it).
     pub fn ask_confirm(&mut self, kind: ConfirmKind, chat_id: i64) {
-        self.row_menu = None;
-        self.confirm_leave = Some((kind, chat_id));
+        self.list_ui = ListUi::ConfirmLeave { kind, chat_id };
     }
 
     /// Cancels the pending confirmation.
     pub fn cancel_confirm(&mut self) {
-        self.confirm_leave = None;
+        if matches!(self.list_ui, ListUi::ConfirmLeave { .. }) {
+            self.list_ui = ListUi::Closed;
+        }
     }
 
     /// Confirms the pending leave/delete: sends the request and closes the
     /// dialog. The list itself refreshes when the network answers with
     /// `Dialogs` + `ChatGone`.
     pub fn confirm_yes(&mut self) {
-        let Some((kind, id)) = self.confirm_leave.take() else {
+        let ListUi::ConfirmLeave { kind, chat_id } = self.list_ui else {
             return;
         };
-        let req = match kind {
-            ConfirmKind::Leave => Request::LeaveChat { id },
-            ConfirmKind::Delete => Request::DeleteChat { id },
-        };
-        let _ = self.req_tx.send(req);
+        self.list_ui = ListUi::Closed;
+        let _ = self.req_tx.send(match kind {
+            ConfirmKind::Leave => Request::LeaveChat { id: chat_id },
+            ConfirmKind::Delete => Request::DeleteChat { id: chat_id },
+        });
     }
 
     // Info panel (chat details + members)
@@ -2461,13 +2503,7 @@ impl State {
         self.muted = false;
         self.topic_reset();
         self.pinned_id = None;
-        self.create_menu_open = false;
-        self.create_dialog = None;
-        self.create_title.clear();
-        self.create_about.clear();
-        self.member_pick.clear();
-        self.row_menu = None;
-        self.confirm_leave = None;
+        self.list_ui = ListUi::Closed;
         self.confirm_clear_cache = false;
         self.sticker_picker_open = false;
         self.emoji_panel_open = false;
@@ -3924,23 +3960,21 @@ mod tests {
         seed_dialogs(&mut state);
 
         state.toggle_create_menu();
-        assert!(state.create_menu_open, "+ picker menu opens");
+        assert_eq!(state.list_ui, ListUi::CreateMenu, "+ picker menu opens");
         state.open_create(CreateKind::Group);
-        assert_eq!(state.create_dialog, Some(CreateKind::Group));
-        assert!(
-            !state.create_menu_open,
-            "picker closes when the modal opens"
+        assert_eq!(
+            state.create_dialog().map(|d| d.0),
+            Some(CreateKind::Group)
         );
         // Contacts seeded from the known dialogs, all unchecked.
-        assert_eq!(state.member_pick.len(), 3);
-        assert!(state.member_pick.iter().all(|(_, _, on)| !on));
+        let (_, _, _, members) = state.create_dialog().unwrap();
+        assert_eq!(members.len(), 3);
+        assert!(members.iter().all(|m| !m.checked));
 
         // Escape cancels and clears the draft.
-        state.create_title = "draft".into();
+        state.create_set_title("draft".into());
         state.escape();
-        assert!(state.create_dialog.is_none());
-        assert!(state.create_title.is_empty());
-        assert!(state.member_pick.is_empty());
+        assert_eq!(state.list_ui, ListUi::Closed);
         drain(&mut req_rx);
     }
 
@@ -3948,11 +3982,11 @@ mod tests {
     fn submit_channel_sends_request_and_closes() {
         let (mut state, mut req_rx) = demo_state();
         state.open_create(CreateKind::Channel);
-        state.create_title = "  My Channel  ".into();
-        state.create_about = "about it".into();
+        state.create_set_title("  My Channel  ".into());
+        state.create_set_about("about it".into());
         state.submit_create();
 
-        assert!(state.create_dialog.is_none(), "modal closes after submit");
+        assert!(state.create_dialog().is_none(), "modal closes after submit");
         let reqs = drain(&mut req_rx);
         assert!(
             matches!(
@@ -3966,7 +4000,7 @@ mod tests {
         // Empty titles are not submitted.
         state.open_create(CreateKind::Channel);
         state.submit_create();
-        assert!(state.create_dialog.is_some());
+        assert!(state.create_dialog().is_some());
         assert!(drain(&mut req_rx).is_empty());
     }
 
@@ -3977,7 +4011,7 @@ mod tests {
         state.open_create(CreateKind::Group);
         state.toggle_member(0);
         state.toggle_member(2);
-        state.create_title = "Team".into();
+        state.create_set_title("Team".into());
         state.submit_create();
 
         let reqs = drain(&mut req_rx);
@@ -4032,15 +4066,20 @@ mod tests {
     fn leave_and_delete_go_through_confirmation() {
         let (mut state, mut req_rx) = demo_state();
         state.open_row_menu(42);
-        assert_eq!(state.row_menu, Some(42));
+        assert_eq!(state.list_ui, ListUi::RowMenu(42));
 
         state.ask_confirm(ConfirmKind::Leave, 42);
-        assert!(state.row_menu.is_none(), "row menu closes");
-        assert_eq!(state.confirm_leave, Some((ConfirmKind::Leave, 42)));
+        assert_eq!(
+            state.list_ui,
+            ListUi::ConfirmLeave {
+                kind: ConfirmKind::Leave,
+                chat_id: 42
+            }
+        );
 
         // Cancel clears without sending anything.
         state.cancel_confirm();
-        assert!(state.confirm_leave.is_none());
+        assert_eq!(state.list_ui, ListUi::Closed);
         assert!(drain(&mut req_rx).is_empty());
 
         // Confirming a delete sends DeleteChat.
@@ -4048,16 +4087,16 @@ mod tests {
         state.confirm_yes();
         let reqs = drain(&mut req_rx);
         assert!(matches!(reqs.last(), Some(Request::DeleteChat { id: 42 })));
-        assert!(state.confirm_leave.is_none());
+        assert_eq!(state.list_ui, ListUi::Closed);
     }
 
     #[test]
     fn escape_closes_row_menu_before_other_overlays() {
         let (mut state, _) = demo_state();
-        state.row_menu = Some(42);
+        state.list_ui = ListUi::RowMenu(42);
         state.editing = Some(2);
         state.escape();
-        assert!(state.row_menu.is_none());
+        assert_eq!(state.list_ui, ListUi::Closed);
         assert_eq!(state.editing, Some(2), "deeper overlays are untouched");
     }
 
